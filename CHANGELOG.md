@@ -2,6 +2,19 @@
 
 All notable changes to ArmWall will be documented in this file.
 
+## [0.9.0] - 2026-12-12
+
+### Added
+- **Chain proxy (`Detour`) support**: any outbound node can chain through an upstream node or strategy group (`Detour`), with DFS loop & max-depth (≤ 4) validation, recursive `udpOutboundCannotRelay` protection, `detour`/`domain_resolver` mutual exclusion, first-hop-only node bypass rules, two-stage backup import validation, and cascade leak protection (`409 Conflict` on delete/disable of referenced front hops; `normalizeStore` auto-disables orphaned downstream nodes).
+- **5 additional outbound protocols & parsers**: added `socks`/`socks5` (optional auth + `DisableUDP`), `http`/`https` (optional TLS + `HTTPVersion` reservation for sing-box 1.15+), `snell` (v4/v6), `tuic` (v5), and `ssh` (`PrivateKey`/`PrivateKeyPassphrase` masked in `/api/state` and restored on `******` updates), with share-link import for `socks://`, `http(s)://`, and `tuic://`.
+- **Dual-engine NaiveProxy outbound (`with_naive_outbound` + fallback toggle)**: detects `with_naive_outbound` in `sing-box` (`sing-box` 1.14.9+ verified) and defaults to native `type: "naive"` outbounds (with `domain_resolver: "direct-dns"`, minimal TLS, and native `detour`, eliminating external worker processes and loopback overhead); adds `prefer_external_naive` setting (`POST /api/settings`) and Web UI toggle in「服务与组件」to switch to external `naive` processes (and Path B `12500+` bridging) on demand.
+- **Dual-track Naive landing chaining (external engine)**: Path A (`http` + TLS + `detour` directly to Caddy `forwardproxy`) and Path B (`direct` inbound on persistent `12500+` bridge port placed at the top of `route.rules` + external `naive` `host-resolver-rules` `MAP <sni> 127.0.0.1`, paired with bridge-aware health checks in `naive-supervisor.sh`).
+- **Web UI P0–P2 upgrade (`web/js/ui.js`)**: auto/light/dark theme switcher, viewport-clamped searchable pickers (fixing Overview dropdown top clipping), slide-over node/ACL/strategy edit drawers, custom confirm & token modals, floating row `···` action menu, unified 2-column 3-section Routing & DNS form layout with disabled-DNS visual indicator, routing subtabs, colored log toolbar, and responsive mobile card layout.
+
+### Changed
+- **Whole-row drag-and-drop node ordering (`web/js/drag.js`)**: holding any non-interactive area of a node row initiates drag reordering (desktop & touch) alongside existing `⋮⋮` handles and arrow buttons.
+- **Documentation consolidation**: merged architecture/proposals/reviews/non-AES ARM performance benchmarks, Phase 1 Armbian host tuning + router PassWall ops, and 7 historical incident reports into three evergreen docs: `docs/ARCHITECTURE.md`, `docs/OPS.md`, and `docs/INCIDENTS.md`.
+
 ## [0.8.0] - 2026-11-25
 
 ### Added

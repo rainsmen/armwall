@@ -6,7 +6,8 @@
 ## 核心特性
 
 ### 代理内核与智能分流
-- **多协议支持**：手动添加、分享链接导入与 HTTPS 订阅刷新，支持 `VLESS`（含 Reality）、`VMess`、`Trojan`、`Shadowsocks`、`Hysteria2`、`AnyTLS` 与 `NaiveProxy`（支持中转节点独立 SNI 与 `host-resolver-rules` 映射）。
+- **多协议支持**：手动添加、分享链接导入与 HTTPS 订阅刷新，支持 12 种出站协议：`VLESS`（含 Reality）、`VMess`、`Trojan`、`Shadowsocks`、`Hysteria2`、`AnyTLS`、`NaiveProxy`（自动探测 `sing-box` `with_naive_outbound` 并默认优先使用原生 `naive` outbound，可在「服务与组件」勾选优先回退外部 `naive` 客户端）、`SOCKS5`（免密/账密与 `DisableUDP`）、`HTTP/HTTPS`（预留 HTTP/2 & HTTP/3）、`Snell`（v4/v6）、`TUIC`（v5）与 `SSH`（支持私钥与密码认证）。
+- **链式代理（Detour）**：任意节点可指定前置代理节点或策略组；原生支持多跳 `detour`（DFS 防环，最大深度 ≤ 4）、递归 UDP 中继校验与级联防泄密（删除/停用前置节点返回 `409 Conflict`，订阅下线自动停用下游而非静默直连）；支持「任意前置 → Naive 落地」双轨方案（路径 A：`http`+TLS+`detour`；路径 B：`direct` inbound `12500+` + 外部 `naive` `host-resolver-rules` 完整 H2 复用，热切前置不重启 `naive`）。
 - **分流模式与规则集**：支持「绕过国内（`bypass_cn`）」「GFW 模式（`gfw`）」「全局代理（`global`）」，内置 4 套离线 SRS 规则包（`geoip-cn`、`geosite-ads`、`geosite-cn`、`geosite-proxy`），支持纯离线首次引导与内容哈希比对免重启更新。
 - **强制代理与节点防回环**：内置 Google Play / Google APIs / 连通性检测域名后缀强制代理（支持自定义扩充）；自动为已启用节点的公网服务器地址与 NaiveProxy 中转 SNI 插入 `direct` 绕过规则，防止全局或旁路模式下流量自回环。
 - **全天候 DNS 架构**：始终生成 `sing-box` 内置 `dns` 块（远程 DoH/DoT + 国内直连 DNS 分流），不依赖宿主机 `systemd-resolved`；`hijack-dns` 采用 `logical and` 规则自动放行发往公共 DNS 的查询；代理节点出站自身域名走 `direct-dns`，避免主节点故障时测活死锁。
@@ -15,10 +16,10 @@
 ### 高可用、故障转移与策略管理
 - **全局自动故障转移（v0.8.0）**：后台常驻协程周期性对在用节点执行 Clash API URLTest；连续失败达阈值后按顺序探测「备用 1 → 备用 2 → …」，跳过不可用节点并通过本地 Clash API **零重启热切**至首个可用备用节点；支持开关控制「原主节点恢复后自动切回」，并在「概览」页实时展示熔断状态与切换记录。
 - **策略组与 ACL**：支持 `Selector`（手动切换）与 `URLTest`（自动测速择优）策略组；TCP/UDP 出站可独立指定节点或策略组；支持按源 IP/CIDR、MAC、协议与目标端口分流的 ACL（MAC ACL 通过独立 TProxy 入口分流）。
-- **多维度测速与拖拽排序**：支持并发批量 `Ping`（`-n -c 3` 平均 RTT）、`TCP`、`URLTest` 节点测速与临时按延迟排序；支持鼠标/触屏拖拽调整节点顺序且不中断现有连接。
+- **多维度测速与现代 Web 控制台**：支持并发批量 `Ping`（`-n -c 3` 平均 RTT）、`TCP`、`URLTest` 节点测速与临时按延迟排序；支持整行按住拖拽调整节点顺序且不中断现有连接；Web 控制台提供自适应明暗主题（`auto` / `light` / `dark`）、带搜索且视口自适配的节点/策略选择器、右侧抽屉编辑器、行内操作菜单、自定义确认弹窗、统一两列三段式「分流与 DNS」表单、分流子页签、彩色日志工具栏与移动端卡片布局。
 
 ### 安全、诊断与低损耗运维
-- **按需作用域重启**：独立比对 `sing-box` 与 `NaiveProxy` 配置指纹，仅重启实际变更的进程；故障转移切流与节点排序等操作零重启。
+- **按需作用域重启**：独立比对 `sing-box` 与外部 `NaiveProxy` 配置指纹，仅重启实际变更的进程；原生 Naive 模式下无需常驻外部 `naive` 进程（零额外进程内存），故障转移切流与节点排序等操作零重启。
 - **一键连通性诊断**：在「系统管理」页实测代理端口、域名/IP（含 SNI）模式探测、SOCKS5 UDP ASSOCIATE 往返、主机解析器及最近日志连接/错误汇总。
 - **安全加固**：管理面板默认 `lan` 私网白名单 + Bearer Token 鉴权（支持面板在线热修改 Token）、严格 CSP、静态目录禁止列表、HTTPS 下载重定向校验、配置导入导出与自动备份回滚、核心在线更新与手动上传（ELF 架构 + SHA256 严格校验）。
 - **NaiveProxy 守护与自愈**：独立进程监督器按 PID 管理实例、错峰并发健康探活与指数退避自愈，配合 `LimitNOFILE=65535` 防止高并发 FD 耗尽。
@@ -50,7 +51,7 @@ curl -fsSL https://github.com/rainsmen/armwall/releases/latest/download/one-clic
 
 # 安装指定版本
 curl -fsSL https://github.com/rainsmen/armwall/releases/latest/download/one-click-install.sh |
-  sudo env ARMWALL_RELEASE=v0.8.0 sh
+  sudo env ARMWALL_RELEASE=v0.9.0 sh
 
 # 开发测试：从源码分支安装（生产环境不推荐）
 curl -fsSL https://github.com/rainsmen/armwall/releases/latest/download/one-click-install.sh |
@@ -111,6 +112,7 @@ sudo ./install.sh ./armwall-linux-armv7
 | 透明代理 TProxy | `0.0.0.0:11081` | 供 nftables 透明网关规则重定向（MAC ACL 依次递增端口） |
 | Clash API | `127.0.0.1:9090` | 仅本地监听，带随机 `clash.secret`，供测速与故障转移热切使用 |
 | NaiveProxy 本地桥接 | `127.0.0.1:12000+` | 每个已启用 Naive 节点独立分配持久端口 |
+| NaiveProxy 链式直连桥 | `127.0.0.1:12500+` | 链式落地 Naive（Path B）专用 `direct` inbound 持久端口 |
 
 - **Token 管理**：可在「系统管理 → 管理 Token」在线修改（≥8 位，原子写入 `/etc/armwall/armwall.env`，立即生效无需重启）。
 - **公网访问**：管理面板使用明文 HTTP，请勿将 `0.0.0.0/0` 加入白名单；如需远程管理，请使用 VPN（如 Tailscale）或带 HTTPS 的反向代理。
@@ -143,13 +145,13 @@ sudo armwall-uninstall --purge
 | `validate.go` / `ports.go` | 节点、策略组、故障转移、ACL、DNS 与端口冲突校验 |
 | `webserver.go` / `auth_token.go` / `api.go` / `api_*.go` | HTTP 安全头与鉴权、Token 热更新、分领域 REST API |
 | `diagnostics.go` / `management.go` / `strategy_runtime.go` / `clash.go` / `runtime.go` | 连通性诊断、备份与核心上传、Clash API、systemd 生命周期控制 |
-| `web/index.html` / `web/styles.css` / `web/js/*.js` | 内嵌无框架 Web 控制台（零内联脚本/样式，严格 CSP） |
+| `web/index.html` / `web/styles.css` / `web/js/*.js` | 内嵌无框架 Web 控制台（零内联脚本/样式与严格 CSP；`ui.js`、`drag.js` 等模块化前端脚本） |
 
 本地开发需要 Go 1.26+ 与 Node.js（用于 JS 语法校验）：
 
 ```bash
 make test
-make release VERSION=0.8.0
+make release VERSION=0.9.0
 ```
 
 ---
@@ -158,8 +160,6 @@ make release VERSION=0.8.0
 
 - [更新日志（CHANGELOG.md）](CHANGELOG.md)
 - [安全策略（SECURITY.md）](SECURITY.md)
-- [全局架构与综合改进计划（v0.4–v0.8 演进）](docs/CONSOLIDATED-IMPROVEMENT-PLAN-2026-10-29.md)
-- [后台自动故障转移设计提案与实施记录](docs/PROPOSAL-BACKGROUND-FAILOVER.md)
-- [深度复评与功能演进（2026-11-03：路由/DNS/诊断/前端加固）](docs/REVIEW-2026-11-03.md)
-- [中转节点 SNI 与 Ping 排查报告（2026-11-09）](docs/REVIEW-2026-11-09.md)
-- [线上故障复盘记录](docs/)（[2026-10-29](docs/INCIDENT-REPORT-2026-10-29.md) · [2026-11-17](docs/INCIDENT-REPORT-2026-11-17.md) · [2026-11-19](docs/INCIDENT-REPORT-2026-11-19.md) · [2026-11-25](docs/INCIDENT-REPORT-2026-11-25.md)）
+- [系统架构、链式代理、双引擎与性能基准（ARCHITECTURE.md）](docs/ARCHITECTURE.md)
+- [宿主网络调优、路由器 PassWall 联动与诊断手册（OPS.md）](docs/OPS.md)
+- [线上故障复盘归档（2026-10 ~ 2026-12）](docs/INCIDENTS.md)
