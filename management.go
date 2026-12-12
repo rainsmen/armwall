@@ -164,6 +164,9 @@ func validateImportedStore(s *Store) error {
 	if err := validateFailoverSettings(&s.Failover, *s); err != nil {
 		return err
 	}
+	if err := validateAllNodeDetours(*s); err != nil {
+		return err
+	}
 	normalizeStore(s)
 	return nil
 }

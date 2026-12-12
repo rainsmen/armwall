@@ -148,3 +148,27 @@ func TestParseDoHAnswersReadsARecords(t *testing.T) {
 		t.Fatal("a response without A records must be rejected")
 	}
 }
+
+func TestDiagnosticsReportsChainedNonUDPOutbound(t *testing.T) {
+	s := Store{
+		Mode:         "bypass_cn",
+		SelectedNode: "vless-child",
+		Nodes: []Node{
+			{ID: "http-front", Name: "HTTPFront", Type: "http", Server: "h.example", Port: 443, TLS: true, Enabled: true},
+			{ID: "vless-child", Name: "Child", Type: "vless", Server: "v.example", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", Detour: "http-front", Enabled: true},
+		},
+	}
+	_, udpOutbound := resolveOutbounds(s)
+	if !udpOutboundCannotRelay(s, udpOutbound) {
+		t.Fatalf("expected chained outbound %q over HTTP to disallow UDP", udpOutbound)
+	}
+	check := udpOutboundCheck(diagnosticsOutbound{
+		TCP:        udpOutbound,
+		UDP:        udpOutbound,
+		UDPRelay:   !udpOutboundCannotRelay(s, udpOutbound),
+		UDPBlocked: s.Mode != "gfw" && udpOutboundCannotRelay(s, udpOutbound),
+	})
+	if !check.OK || !strings.Contains(check.Detail, "block") {
+		t.Fatalf("unexpected chained UDP outbound diagnostic: %+v", check)
+	}
+}

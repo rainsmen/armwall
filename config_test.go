@@ -79,14 +79,15 @@ func TestRealityOutboundDefaultsToUTLS(t *testing.T) {
 
 func TestNaiveProxyUsesLocalSOCKSBridge(t *testing.T) {
 	dir := t.TempDir()
-	oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldNaivePort := configPath, macACLPath, naiveConfigDir, logDir, naiveProxyPort
+	oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldNaivePort, oldNativeFn := configPath, macACLPath, naiveConfigDir, logDir, naiveProxyPort, singBoxSupportsNativeNaiveFn
 	configPath = filepath.Join(dir, "sing-box.json")
 	macACLPath = filepath.Join(dir, "mac-acl.tsv")
 	naiveConfigDir = filepath.Join(dir, "naive")
 	logDir = filepath.Join(dir, "logs")
 	naiveProxyPort = 12000
+	singBoxSupportsNativeNaiveFn = func() bool { return false }
 	t.Cleanup(func() {
-		configPath, macACLPath, naiveConfigDir, logDir, naiveProxyPort = oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldNaivePort
+		configPath, macACLPath, naiveConfigDir, logDir, naiveProxyPort, singBoxSupportsNativeNaiveFn = oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldNaivePort, oldNativeFn
 	})
 	s := Store{Mode: "global", ProxyPort: 11080, SelectedNode: "n1", Nodes: []Node{{ID: "n1", Name: "naive", Type: "naive", Server: "example.com", Port: 443, Username: "alice@example.com", Password: "p@ss", Transport: "https", Enabled: true}}}
 	generated := config(s)
@@ -741,5 +742,220 @@ func TestConfigBypassesProxyNodeAddressesAndIncludesPlayDomains(t *testing.T) {
 		if !found {
 			t.Fatalf("missing built-in force proxy suffix %q in %v", want, forceSuffixes)
 		}
+	}
+}
+
+func TestDetourConfigIsolationPathAAndPathB(t *testing.T) {
+	s := Store{
+		Mode:         "bypass_cn",
+		ProxyPort:    11080,
+		SelectedNode: "land-naive",
+		Nodes: []Node{
+			{ID: "front-vless", Name: "Front", Type: "vless", Server: "front.example.com", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", TLS: true, Enabled: true},
+			{ID: "land-http", Name: "PathA", Type: "http", Server: "landing-a.example.com", Port: 443, Username: "u", Password: "p", TLS: true, ServerName: "sni-a.example.com", Detour: "front-vless", Enabled: true},
+			{ID: "land-socks", Name: "Socks", Type: "socks", Server: "socks.example.com", Port: 1080, DisableUDP: true, Detour: "front-vless", Enabled: true},
+			{ID: "land-snell4", Name: "Snell4", Type: "snell", Server: "snell4.example.com", Port: 4430, Password: "psk", SnellVersion: 4, Obfs: "http", Host: "obfs.example.com", Detour: "front-vless", Enabled: true},
+			{ID: "land-snell6", Name: "Snell6", Type: "snell", Server: "snell6.example.com", Port: 4431, Password: "longenoughpsk12", SnellVersion: 6, SnellMode: "unshaped", Detour: "front-vless", Enabled: true},
+			{ID: "land-tuic", Name: "TUIC", Type: "tuic", Server: "tuic.example.com", Port: 8443, UUID: "11111111-1111-1111-1111-111111111111", Password: "pw", TLS: true, CongestionControl: "bbr", UDPRelayMode: "native", ZeroRTTHandshake: true, Detour: "front-vless", Enabled: true},
+			{ID: "land-ssh", Name: "SSH", Type: "ssh", Server: "ssh.example.com", Port: 22, Username: "root", PrivateKey: "KEYDATA", HostKey: "ssh-ed25519 AAAA\nssh-rsa BBBB", Detour: "front-vless", Enabled: true},
+			{ID: "land-naive", Name: "PathB", Type: "naive", Server: "relay-b.example.com", Port: 4435, ServerName: "origin-b.example.com", Username: "u", Password: "p", Transport: "https", Detour: "front-vless", NaivePort: 12000, NaiveBridgePort: 12500, Enabled: true},
+		},
+	}
+
+	// Verify bypass targets exclude all landing nodes (including landing naive Server & ServerName).
+	domains, _ := proxyNodeBypassTargets(s)
+	if len(domains) != 1 || domains[0] != "front.example.com" {
+		t.Fatalf("unexpected bypass domains (landing nodes must be excluded): %v", domains)
+	}
+
+	// Verify Path B naive binding output.
+	bindings := naiveBindings(s)
+	if len(bindings) != 1 || bindings[0].BridgePort != 12500 {
+		t.Fatalf("unexpected naive bindings: %+v", bindings)
+	}
+	var naiveCfg map[string]string
+	if err := json.Unmarshal([]byte(bindings[0].Config), &naiveCfg); err != nil {
+		t.Fatal(err)
+	}
+	if naiveCfg["proxy"] != "https://u:p@origin-b.example.com:12500" || naiveCfg["host-resolver-rules"] != "MAP origin-b.example.com 127.0.0.1" {
+		t.Fatalf("unexpected Path B naive config: %s", bindings[0].Config)
+	}
+
+	generated := config(s)
+
+	// Verify Path B bridge rule is at index 0 BEFORE sniff, and direct inbound exists.
+	rules := generated["route"].(map[string]any)["rules"].([]any)
+	firstRule := rules[0].(map[string]any)
+	if fmt.Sprint(firstRule["inbound"]) != "[naive-bridge-land-naive]" || firstRule["outbound"] != "front-vless" {
+		t.Fatalf("Path B bridge rule must be first rule before sniff, got: %+v", rules[0])
+	}
+	foundDirectInbound := false
+	for _, raw := range generated["inbounds"].([]any) {
+		inb := raw.(map[string]any)
+		if inb["tag"] == "naive-bridge-land-naive" {
+			foundDirectInbound = inb["type"] == "direct" && inb["listen"] == "127.0.0.1" && inb["listen_port"] == 12500 && inb["override_address"] == "relay-b.example.com" && inb["override_port"] == 4435
+		}
+	}
+	if !foundDirectInbound {
+		t.Fatalf("missing Path B direct inbound in %+v", generated["inbounds"])
+	}
+
+	// Verify outbound field isolation & detour/domain_resolver mutual exclusion.
+	byTag := map[string]map[string]any{}
+	for _, raw := range generated["outbounds"].([]any) {
+		o := raw.(map[string]any)
+		byTag[o["tag"].(string)] = o
+	}
+	if byTag["front-vless"]["domain_resolver"] != "direct-dns" || byTag["front-vless"]["detour"] != nil {
+		t.Fatalf("direct front hop must keep domain_resolver: %+v", byTag["front-vless"])
+	}
+	for _, tag := range []string{"land-http", "land-socks", "land-snell4", "land-snell6", "land-tuic", "land-ssh"} {
+		o := byTag[tag]
+		if o["detour"] != "front-vless" || o["domain_resolver"] != nil {
+			t.Fatalf("%s must output detour and omit domain_resolver: %+v", tag, o)
+		}
+	}
+	if byTag["land-http"]["version"] != nil || byTag["land-http"]["transport"] != nil || byTag["land-http"]["flow"] != nil {
+		t.Fatalf("http outbound leaked forbidden fields: %+v", byTag["land-http"])
+	}
+	if byTag["land-socks"]["version"] != "5" || byTag["land-socks"]["network"] != "tcp" || byTag["land-socks"]["tls"] != nil {
+		t.Fatalf("socks outbound invalid: %+v", byTag["land-socks"])
+	}
+	if byTag["land-snell4"]["psk"] != "psk" || byTag["land-snell4"]["obfs_mode"] != "http" || byTag["land-snell4"]["password"] != nil || byTag["land-snell4"]["tls"] != nil {
+		t.Fatalf("snell4 outbound invalid: %+v", byTag["land-snell4"])
+	}
+	if byTag["land-snell6"]["mode"] != "unshaped" || byTag["land-snell6"]["version"] != 6 {
+		t.Fatalf("snell6 outbound invalid: %+v", byTag["land-snell6"])
+	}
+	if byTag["land-tuic"]["congestion_control"] != "bbr" || byTag["land-tuic"]["udp_relay_mode"] != "native" || byTag["land-tuic"]["zero_rtt_handshake"] != true {
+		t.Fatalf("tuic outbound invalid: %+v", byTag["land-tuic"])
+	}
+	if byTag["land-ssh"]["user"] != "root" || len(byTag["land-ssh"]["host_key"].([]string)) != 2 || byTag["land-ssh"]["username"] != nil {
+		t.Fatalf("ssh outbound invalid: %+v", byTag["land-ssh"])
+	}
+
+	// Verify recursive udpOutboundCannotRelay.
+	sChain := Store{
+		Nodes: []Node{
+			{ID: "naive-front", Type: "naive", Server: "n.example", Port: 443, Username: "u", Password: "p", Enabled: true},
+			{ID: "vless-over-naive", Type: "vless", Server: "v.example", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", Detour: "naive-front", Enabled: true},
+			{ID: "vless-direct", Type: "vless", Server: "vd.example", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", Enabled: true},
+		},
+		StrategyGroups: []StrategyGroup{
+			{ID: "grp-no-udp", Name: "NoUDP", Type: "selector", NodeIDs: []string{"naive-front", "vless-over-naive"}},
+			{ID: "grp-mixed", Name: "Mixed", Type: "selector", NodeIDs: []string{"vless-over-naive", "vless-direct"}},
+		},
+	}
+	if !udpOutboundCannotRelay(sChain, "vless-over-naive") {
+		t.Fatal("vless -> naive must be marked as cannot relay UDP")
+	}
+	if !udpOutboundCannotRelay(sChain, "grp-no-udp") {
+		t.Fatal("group where all members cannot relay UDP must return true")
+	}
+	if udpOutboundCannotRelay(sChain, "grp-mixed") {
+		t.Fatal("group with a UDP-capable member must return false")
+	}
+}
+
+func TestNativeNaiveOutboundAndExternalToggle(t *testing.T) {
+	dir := t.TempDir()
+	oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldNaivePort, oldBridgePort, oldNativeFn := configPath, macACLPath, naiveConfigDir, logDir, naiveProxyPort, naiveBridgePort, singBoxSupportsNativeNaiveFn
+	configPath = filepath.Join(dir, "sing-box.json")
+	macACLPath = filepath.Join(dir, "mac-acl.tsv")
+	naiveConfigDir = filepath.Join(dir, "naive")
+	logDir = filepath.Join(dir, "logs")
+	naiveProxyPort = 12000
+	naiveBridgePort = 12500
+	singBoxSupportsNativeNaiveFn = func() bool { return true }
+	t.Cleanup(func() {
+		configPath, macACLPath, naiveConfigDir, logDir, naiveProxyPort, naiveBridgePort, singBoxSupportsNativeNaiveFn = oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldNaivePort, oldBridgePort, oldNativeFn
+	})
+
+	s := Store{
+		Mode:         "global",
+		ProxyPort:    11080,
+		SelectedNode: "n-https",
+		Nodes: []Node{
+			{ID: "front", Name: "Front", Type: "vless", Server: "front.example.com", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", TLS: true, Enabled: true},
+			{ID: "n-https", Name: "DirectNaive", Type: "naive", Server: "example.com", Port: 443, Username: "alice", Password: "secret", Transport: "https", Insecure: true, ALPN: "h2", Fingerprint: "chrome", Enabled: true},
+			{ID: "n-quic", Name: "QuicNaive", Type: "naive", Server: "quic.example.com", Port: 4431, Username: "u", Password: "p", Transport: "quic", Enabled: true},
+			{ID: "n-relay", Name: "RelayNaive", Type: "naive", Server: "2001:db8::9", Port: 4435, ServerName: "origin.example.com", Username: "u", Password: "p", Transport: "https", Enabled: true},
+			{ID: "n-chain", Name: "ChainNaive", Type: "naive", Server: "land.example.com", Port: 443, ServerName: "land-sni.example.com", Username: "u", Password: "p", Transport: "https", Detour: "front", NaivePort: 12000, NaiveBridgePort: 12500, Enabled: true},
+		},
+	}
+
+	// Default: native sing-box naive outbound when with_naive_outbound is present.
+	if bindings := naiveBindings(s); len(bindings) != 0 {
+		t.Fatalf("expected 0 naive bindings in native mode, got %d", len(bindings))
+	}
+	generated := config(s)
+	byTag := map[string]map[string]any{}
+	for _, raw := range generated["outbounds"].([]any) {
+		o := raw.(map[string]any)
+		byTag[o["tag"].(string)] = o
+	}
+	httpsOut := byTag["n-https"]
+	tlsBlock, _ := httpsOut["tls"].(map[string]any)
+	if httpsOut["type"] != "naive" || httpsOut["domain_resolver"] != "direct-dns" || httpsOut["quic"] != nil || httpsOut["insecure_concurrency"] != nil || tlsBlock["enabled"] != true || tlsBlock["server_name"] != "example.com" || tlsBlock["insecure"] != nil || tlsBlock["alpn"] != nil || tlsBlock["utls"] != nil {
+		t.Fatalf("unexpected native https naive outbound: %+v", httpsOut)
+	}
+	if byTag["n-quic"]["quic"] != true {
+		t.Fatalf("quic naive outbound must set quic=true: %+v", byTag["n-quic"])
+	}
+	relayTLS := byTag["n-relay"]["tls"].(map[string]any)
+	if byTag["n-relay"]["server"] != "2001:db8::9" || relayTLS["server_name"] != "origin.example.com" {
+		t.Fatalf("relay naive outbound mismatch: %+v", byTag["n-relay"])
+	}
+	chainOut := byTag["n-chain"]
+	chainTLS := chainOut["tls"].(map[string]any)
+	if chainOut["detour"] != "front" || chainOut["domain_resolver"] != "direct-dns" || chainTLS["server_name"] != "land-sni.example.com" {
+		t.Fatalf("chained native naive outbound mismatch: %+v", chainOut)
+	}
+	for _, raw := range generated["inbounds"].([]any) {
+		inb := raw.(map[string]any)
+		if inb["tag"] == naiveBridgeTag("n-chain") {
+			t.Fatalf("native naive mode must not emit Path B bridge inbound: %+v", inb)
+		}
+	}
+	if err := writeConfig(s); err != nil {
+		t.Fatal(err)
+	}
+	entries, err := os.ReadDir(naiveConfigDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(entries) != 0 {
+		t.Fatalf("expected 0 naive json files in native mode, got %d", len(entries))
+	}
+
+	// Opt-in PreferExternalNaive = true falls back cleanly to external naive + Path B bridge.
+	s.PreferExternalNaive = true
+	if bindings := naiveBindings(s); len(bindings) != 4 {
+		t.Fatalf("expected 4 naive bindings when PreferExternalNaive=true, got %d", len(bindings))
+	}
+	extCfg := config(s)
+	extByTag := map[string]map[string]any{}
+	for _, raw := range extCfg["outbounds"].([]any) {
+		o := raw.(map[string]any)
+		extByTag[o["tag"].(string)] = o
+	}
+	if extByTag["n-https"]["type"] != "socks" || extByTag["n-chain"]["type"] != "socks" {
+		t.Fatalf("external fallback must emit socks outbounds, got %+v / %+v", extByTag["n-https"], extByTag["n-chain"])
+	}
+	foundBridge := false
+	for _, raw := range extCfg["inbounds"].([]any) {
+		if raw.(map[string]any)["tag"] == naiveBridgeTag("n-chain") {
+			foundBridge = true
+		}
+	}
+	if !foundBridge {
+		t.Fatal("expected Path B direct bridge inbound when PreferExternalNaive=true")
+	}
+
+	// Auto fallback when sing-box lacks with_naive_outbound even with PreferExternalNaive=false.
+	s.PreferExternalNaive = false
+	singBoxSupportsNativeNaiveFn = func() bool { return false }
+	if useNativeNaiveOutbound(s) || len(naiveBindings(s)) != 4 {
+		t.Fatal("expected automatic fallback to external naive when sing-box lacks with_naive_outbound")
 	}
 }

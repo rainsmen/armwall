@@ -86,6 +86,12 @@ func validateRuntimePorts(s Store) error {
 			port int
 			name string
 		}{binding.Port, "NaiveProxy"})
+		if binding.BridgePort > 0 {
+			listeners = append(listeners, struct {
+				port int
+				name string
+			}{binding.BridgePort, "NaiveProxy bridge"})
+		}
 	}
 	seen := make(map[int]string, len(listeners))
 	for _, listener := range listeners {

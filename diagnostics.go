@@ -287,7 +287,7 @@ func singBoxConfigCheck() diagnosticsCheck {
 		check.Detail = "未安装 sing-box"
 		return check
 	}
-	out, err := runCommandTimeout(10*time.Second, checker, "check", "-c", configPath)
+	out, err := runCommandTimeout(15*time.Second, checker, "check", "-c", configPath)
 	if err != nil {
 		check.Detail = "校验失败: " + strings.TrimSpace(string(out))
 		return check

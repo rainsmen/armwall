@@ -5,42 +5,55 @@ import (
 )
 
 type Node struct {
-	ID               string `json:"id"`
-	Name             string `json:"name"`
-	Type             string `json:"type"`
-	Server           string `json:"server"`
-	UUID             string `json:"uuid"`
-	Password         string `json:"password"`
-	Port             int    `json:"port"`
-	TLS              bool   `json:"tls"`
-	ServerName       string `json:"server_name"`
-	Insecure         bool   `json:"insecure"`
-	Username         string `json:"username"`
-	Method           string `json:"method"`
-	Security         string `json:"security"`
-	AlterID          int    `json:"alter_id"`
-	Flow             string `json:"flow"`
-	Transport        string `json:"transport"`
-	Host             string `json:"host"`
-	Path             string `json:"path"`
-	ServiceName      string `json:"service_name"`
-	ALPN             string `json:"alpn"`
-	Fingerprint      string `json:"fingerprint"`
-	RealityPublicKey string `json:"reality_public_key"`
-	RealityShortID   string `json:"reality_short_id"`
-	Obfs             string `json:"obfs"`
-	ObfsPassword     string `json:"obfs_password"`
-	UpMbps           int    `json:"up_mbps"`
-	DownMbps         int    `json:"down_mbps"`
-	Plugin           string `json:"plugin"`
-	PluginOpts       string `json:"plugin_opts"`
-	Group            string `json:"group"`
-	SubscriptionID   string `json:"subscription_id"`
-	Enabled          bool   `json:"enabled"`
-	SortOrder        int    `json:"sort_order"`
-	NameOverride     string `json:"name_override,omitempty"`
-	GroupOverride    string `json:"group_override,omitempty"`
-	NaivePort        int    `json:"naive_port,omitempty"`
+	ID                   string `json:"id"`
+	Name                 string `json:"name"`
+	Type                 string `json:"type"`
+	Server               string `json:"server"`
+	UUID                 string `json:"uuid"`
+	Password             string `json:"password"`
+	Port                 int    `json:"port"`
+	TLS                  bool   `json:"tls"`
+	ServerName           string `json:"server_name"`
+	Insecure             bool   `json:"insecure"`
+	Username             string `json:"username"`
+	Method               string `json:"method"`
+	Security             string `json:"security"`
+	AlterID              int    `json:"alter_id"`
+	Flow                 string `json:"flow"`
+	Transport            string `json:"transport"`
+	Host                 string `json:"host"`
+	Path                 string `json:"path"`
+	ServiceName          string `json:"service_name"`
+	ALPN                 string `json:"alpn"`
+	Fingerprint          string `json:"fingerprint"`
+	RealityPublicKey     string `json:"reality_public_key"`
+	RealityShortID       string `json:"reality_short_id"`
+	Obfs                 string `json:"obfs"`
+	ObfsPassword         string `json:"obfs_password"`
+	UpMbps               int    `json:"up_mbps"`
+	DownMbps             int    `json:"down_mbps"`
+	Plugin               string `json:"plugin"`
+	PluginOpts           string `json:"plugin_opts"`
+	Group                string `json:"group"`
+	SubscriptionID       string `json:"subscription_id"`
+	Enabled              bool   `json:"enabled"`
+	SortOrder            int    `json:"sort_order"`
+	NameOverride         string `json:"name_override,omitempty"`
+	GroupOverride        string `json:"group_override,omitempty"`
+	NaivePort            int    `json:"naive_port,omitempty"`
+	NaiveBridgePort      int    `json:"naive_bridge_port,omitempty"`
+	Detour               string `json:"detour,omitempty"`
+	DisableUDP           bool   `json:"disable_udp,omitempty"`
+	HTTPVersion          int    `json:"http_version,omitempty"`
+	SnellVersion         int    `json:"snell_version,omitempty"`
+	SnellMode            string `json:"snell_mode,omitempty"`
+	SnellReuse           *bool  `json:"snell_reuse,omitempty"`
+	CongestionControl    string `json:"congestion_control,omitempty"`
+	UDPRelayMode         string `json:"udp_relay_mode,omitempty"`
+	ZeroRTTHandshake     bool   `json:"zero_rtt_handshake,omitempty"`
+	PrivateKey           string `json:"private_key,omitempty"`
+	PrivateKeyPassphrase string `json:"private_key_passphrase,omitempty"`
+	HostKey              string `json:"host_key,omitempty"`
 }
 
 type StrategyGroup struct {
@@ -76,9 +89,10 @@ type macACLBinding struct {
 }
 
 type naiveBinding struct {
-	Node   Node
-	Port   int
-	Config string
+	Node       Node
+	Port       int
+	BridgePort int
+	Config     string
 }
 
 type DNSSettings struct {
@@ -111,25 +125,26 @@ type FailoverSettings struct {
 }
 
 type Store struct {
-	Revision         int64                        `json:"revision,omitempty"`
-	SchemaVersion    int                          `json:"schema_version,omitempty"`
-	Nodes            []Node                       `json:"nodes"`
-	SubscriptionURLs []string                     `json:"subscription_urls"`
-	Mode             string                       `json:"mode"`
-	ProxyPort        int                          `json:"proxy_port"`
-	SelectedNode     string                       `json:"selected_node"`
-	UpdateHours      int                          `json:"update_hours"`
-	LogLevel         string                       `json:"log_level"`
-	RuleUpdateHours  int                          `json:"rule_update_hours"`
-	RuleBackups      map[string]string            `json:"rule_backups"`
-	RuleSettings     map[string]RuleUpdateSetting `json:"rule_settings"`
-	Subscriptions    []Subscription               `json:"subscriptions"`
-	StrategyGroups   []StrategyGroup              `json:"strategy_groups"`
-	TCPOutbound      string                       `json:"tcp_outbound"`
-	UDPOutbound      string                       `json:"udp_outbound"`
-	ACLRules         []ACLRule                    `json:"acl_rules"`
-	DNS              DNSSettings                  `json:"dns"`
-	AdBlockEnabled   *bool                        `json:"ad_block_enabled,omitempty"`
+	Revision            int64                        `json:"revision,omitempty"`
+	SchemaVersion       int                          `json:"schema_version,omitempty"`
+	Nodes               []Node                       `json:"nodes"`
+	SubscriptionURLs    []string                     `json:"subscription_urls"`
+	Mode                string                       `json:"mode"`
+	ProxyPort           int                          `json:"proxy_port"`
+	SelectedNode        string                       `json:"selected_node"`
+	PreferExternalNaive bool                         `json:"prefer_external_naive"`
+	UpdateHours         int                          `json:"update_hours"`
+	LogLevel            string                       `json:"log_level"`
+	RuleUpdateHours     int                          `json:"rule_update_hours"`
+	RuleBackups         map[string]string            `json:"rule_backups"`
+	RuleSettings        map[string]RuleUpdateSetting `json:"rule_settings"`
+	Subscriptions       []Subscription               `json:"subscriptions"`
+	StrategyGroups      []StrategyGroup              `json:"strategy_groups"`
+	TCPOutbound         string                       `json:"tcp_outbound"`
+	UDPOutbound         string                       `json:"udp_outbound"`
+	ACLRules            []ACLRule                    `json:"acl_rules"`
+	DNS                 DNSSettings                  `json:"dns"`
+	AdBlockEnabled      *bool                        `json:"ad_block_enabled,omitempty"`
 	// ForceProxyDomains lists extra domains (bare names, matched as suffixes)
 	// that must always be proxied before the China-direct rules. Built-in
 	// defaults cover the Google Play / Google APIs download hosts.

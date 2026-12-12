@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"strings"
 	"time"
 )
 
@@ -92,6 +93,10 @@ func apiStrategy(w http.ResponseWriter, r *http.Request, s Store) {
 		}
 		s.StrategyGroups[index] = group
 	}
+	if err := validateAllNodeDetours(s); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -119,6 +124,10 @@ func apiStrategyDelete(w http.ResponseWriter, r *http.Request, s Store) {
 	s.StrategyGroups = kept
 	if len(s.StrategyGroups) == before {
 		http.Error(w, "strategy not found", 404)
+		return
+	}
+	if deps := detourDependents(s, map[string]bool{v.ID: true}); len(deps) > 0 {
+		http.Error(w, fmt.Sprintf("cannot delete strategy: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
 		return
 	}
 	if err := persistStore(s, true); err != nil {

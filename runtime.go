@@ -61,7 +61,7 @@ func restartSingBox() error {
 		return fmt.Errorf("sing-box restart failed: %s", strings.TrimSpace(string(out)))
 	}
 	address := fmt.Sprintf("127.0.0.1:%d", getProxyPort())
-	for i := 0; i < 80; i++ {
+	for i := 0; i < 150; i++ {
 		conn, dialErr := net.DialTimeout("tcp", address, 150*time.Millisecond)
 		if dialErr == nil {
 			conn.Close()

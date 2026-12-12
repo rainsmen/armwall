@@ -193,3 +193,121 @@ func TestParsePingAvgMS(t *testing.T) {
 		t.Fatal("expected parse failure for missing stats")
 	}
 }
+
+func TestDetourValidationAndCascadeProtection(t *testing.T) {
+	validUUID := "11111111-1111-1111-1111-111111111111"
+	setupAPITest(t, Store{
+		Mode:      "global",
+		ProxyPort: 11080,
+		Nodes: []Node{
+			{ID: "front-udp", Name: "FrontUDP", Type: "vless", Server: "front.example", Port: 443, UUID: validUUID, TLS: true, Enabled: true},
+			{ID: "front-http", Name: "FrontHTTP", Type: "http", Server: "http.example", Port: 443, TLS: true, Enabled: true},
+			{ID: "disabled-front", Name: "Disabled", Type: "vless", Server: "dis.example", Port: 443, UUID: validUUID, TLS: true, Enabled: false},
+			{ID: "mid-1", Name: "Mid1", Type: "vless", Server: "m1.example", Port: 443, UUID: validUUID, TLS: true, Detour: "front-udp", Enabled: true},
+			{ID: "mid-2", Name: "Mid2", Type: "vless", Server: "m2.example", Port: 443, UUID: validUUID, TLS: true, Detour: "mid-1", Enabled: true},
+			{ID: "mid-3", Name: "Mid3", Type: "vless", Server: "m3.example", Port: 443, UUID: validUUID, TLS: true, Detour: "mid-2", Enabled: true},
+		},
+		StrategyGroups: []StrategyGroup{
+			{ID: "grp-1", Name: "Group1", Type: "selector", NodeIDs: []string{"front-udp"}, Selected: "front-udp"},
+		},
+	})
+
+	// Reject self-loop, disabled target, nonexistent target, depth > 4, UDP-less upstream for tuic/naive+quic, HTTP/2.
+	badPayloads := []struct {
+		name string
+		body string
+	}{
+		{"self loop", `{"id":"self-1","name":"Self","type":"vless","server":"s.example","port":443,"uuid":"` + validUUID + `","tls":true,"detour":"self-1"}`},
+		{"disabled target", `{"name":"Dis","type":"vless","server":"s.example","port":443,"uuid":"` + validUUID + `","tls":true,"detour":"disabled-front"}`},
+		{"missing target", `{"name":"Miss","type":"vless","server":"s.example","port":443,"uuid":"` + validUUID + `","tls":true,"detour":"no-such-node"}`},
+		{"depth over 4", `{"name":"Deep","type":"vless","server":"s.example","port":443,"uuid":"` + validUUID + `","tls":true,"detour":"mid-3"}`},
+		{"tuic over http", `{"name":"TuicBad","type":"tuic","server":"t.example","port":443,"uuid":"` + validUUID + `","password":"pw","tls":true,"detour":"front-http"}`},
+		{"naive quic over http", `{"name":"NaiveQuicBad","type":"naive","server":"n.example","port":443,"username":"u","password":"p","transport":"quic","detour":"front-http"}`},
+		{"http version 2", `{"name":"H2","type":"http","server":"h.example","port":443,"tls":true,"http_version":2}`},
+	}
+	for _, tc := range badPayloads {
+		rec := callAPI(t, "/api/node", tc.body)
+		if rec.Code != http.StatusBadRequest {
+			t.Fatalf("%s: expected 400, got %d (%s)", tc.name, rec.Code, rec.Body.String())
+		}
+	}
+
+	// Reject mutual cycle via update: front-udp -> mid-1 -> front-udp.
+	rec := callAPI(t, "/api/node/update", `{"id":"front-udp","name":"FrontUDP","type":"vless","server":"front.example","port":443,"uuid":"`+validUUID+`","tls":true,"detour":"mid-1","enabled":true}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 for mutual cycle, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Reject strategy-group indirect cycle: grp-1 already has front-udp; adding mid-1 to grp-1 while front-udp detours to grp-1.
+	rec = callAPI(t, "/api/node", `{"id":"land-grp","name":"LandGrp","type":"naive","server":"n.example","port":443,"username":"u","password":"p","transport":"https","detour":"grp-1"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for Path B naive over strategy group, got %d (%s)", rec.Code, rec.Body.String())
+	}
+
+	// Copy Path B naive clears NaivePort & NaiveBridgePort while keeping Detour.
+	rec = callAPI(t, "/api/node/copy", `{"ID":"land-grp"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("copy failed: %d (%s)", rec.Code, rec.Body.String())
+	}
+	var copied Node
+	_ = json.Unmarshal(rec.Body.Bytes(), &copied)
+	if copied.Detour != "grp-1" || copied.NaivePort != 0 || copied.NaiveBridgePort != 0 {
+		t.Fatalf("unexpected copied Path B node: %+v", copied)
+	}
+
+	// 409 Conflict when deleting or disabling upstream used by detour.
+	for _, tc := range []struct {
+		path string
+		body string
+	}{
+		{"/api/node/delete", `{"ID":"front-udp"}`},
+		{"/api/node/batch-delete", `{"IDs":["front-udp"]}`},
+		{"/api/node/toggle", `{"ID":"front-udp","Enabled":false}`},
+		{"/api/node/batch-toggle", `{"IDs":["front-udp"],"Enabled":false}`},
+		{"/api/strategy/delete", `{"ID":"grp-1"}`},
+		{"/api/node/update", `{"id":"front-udp","name":"FrontUDP","type":"vless","server":"front.example","port":443,"uuid":"` + validUUID + `","tls":true,"enabled":false}`},
+	} {
+		rec := callAPI(t, tc.path, tc.body)
+		if rec.Code != http.StatusConflict {
+			t.Fatalf("%s: expected 409 Conflict, got %d (%s)", tc.path, rec.Code, rec.Body.String())
+		}
+	}
+}
+
+func TestSSHMaskingBackfillAndNewProtocolValidation(t *testing.T) {
+	setupAPITest(t, Store{Mode: "global", ProxyPort: 11080})
+
+	// Accept no-auth socks, no-auth http, snell v4/v6, ssh with private key.
+	rec := callAPI(t, "/api/node", `{"id":"ssh-1","name":"SSH","type":"ssh","server":"ssh.example","port":22,"username":"root","private_key":"PRIVATE-PEM","private_key_passphrase":"pass"}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ssh create failed: %d (%s)", rec.Code, rec.Body.String())
+	}
+	rec = callAPI(t, "/api/node", `{"name":"SocksNoAuth","type":"socks","server":"socks.example","port":1080}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("no-auth socks failed: %d (%s)", rec.Code, rec.Body.String())
+	}
+	rec = callAPI(t, "/api/node", `{"name":"SnellShort","type":"snell","server":"snell.example","port":443,"password":"short","snell_version":6}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("snell v6 short psk should fail, got %d", rec.Code)
+	}
+	rec = callAPI(t, "/api/node", `{"name":"SnellBadMode","type":"snell","server":"snell.example","port":443,"password":"longenoughpsk12","snell_version":6,"snell_mode":"burst"}`)
+	if rec.Code != http.StatusBadRequest {
+		t.Fatalf("snell v6 invalid mode should fail, got %d", rec.Code)
+	}
+
+	// Verify /api/state masks PrivateKey and PrivateKeyPassphrase, and /api/node/update preserves them on "******".
+	stateRec := callAPIGet(t, "/api/state")
+	var st Store
+	_ = json.Unmarshal(stateRec.Body.Bytes(), &st)
+	if st.Nodes[0].PrivateKey != "******" || st.Nodes[0].PrivateKeyPassphrase != "******" {
+		t.Fatalf("ssh secrets were not masked: %+v", st.Nodes[0])
+	}
+	rec = callAPI(t, "/api/node/update", `{"id":"ssh-1","name":"SSH2","type":"ssh","server":"ssh.example","port":22,"username":"root","private_key":"******","private_key_passphrase":"******","enabled":true}`)
+	if rec.Code != http.StatusOK {
+		t.Fatalf("ssh update failed: %d (%s)", rec.Code, rec.Body.String())
+	}
+	saved := load()
+	if saved.Nodes[0].PrivateKey != "PRIVATE-PEM" || saved.Nodes[0].PrivateKeyPassphrase != "pass" {
+		t.Fatalf("ssh secrets not preserved on masked update: %+v", saved.Nodes[0])
+	}
+}

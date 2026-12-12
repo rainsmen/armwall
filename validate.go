@@ -4,19 +4,33 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"sort"
 	"strconv"
 	"strings"
 )
+
+const maxDetourDepth = 4
 
 func validateNode(n *Node) error {
 	n.Name = strings.TrimSpace(n.Name)
 	n.Type = strings.ToLower(strings.TrimSpace(n.Type))
 	n.Server = strings.TrimSpace(n.Server)
 	n.Group = strings.TrimSpace(n.Group)
-	if n.Type == "ss" {
+	n.Detour = strings.TrimSpace(n.Detour)
+	switch n.Type {
+	case "ss":
 		n.Type = "shadowsocks"
+	case "socks5":
+		n.Type = "socks"
+	case "https":
+		n.Type = "http"
+		n.TLS = true
 	}
-	allowed := map[string]bool{"vless": true, "vmess": true, "trojan": true, "shadowsocks": true, "hysteria2": true, "anytls": true, "naive": true}
+	allowed := map[string]bool{
+		"vless": true, "vmess": true, "trojan": true, "shadowsocks": true,
+		"hysteria2": true, "anytls": true, "naive": true,
+		"socks": true, "http": true, "snell": true, "tuic": true, "ssh": true,
+	}
 	if !allowed[n.Type] {
 		return fmt.Errorf("unsupported node type")
 	}
@@ -56,6 +70,57 @@ func validateNode(n *Node) error {
 		if !n.TLS {
 			return fmt.Errorf("anytls node requires TLS")
 		}
+	case "socks":
+		if n.TLS {
+			return fmt.Errorf("socks node does not support TLS")
+		}
+	case "http":
+		if n.HTTPVersion < 0 || n.HTTPVersion > 3 {
+			return fmt.Errorf("invalid HTTP version")
+		}
+		if n.HTTPVersion >= 2 {
+			return fmt.Errorf("HTTP/2 and HTTP/3 require sing-box >= 1.15.0")
+		}
+	case "snell":
+		if strings.TrimSpace(n.Password) == "" {
+			return fmt.Errorf("snell node requires psk")
+		}
+		if n.SnellVersion == 0 {
+			n.SnellVersion = 4
+		}
+		if n.SnellVersion != 4 && n.SnellVersion != 6 {
+			return fmt.Errorf("snell version must be 4 or 6")
+		}
+		if n.SnellVersion == 6 && (len(n.Password) < 12 || len(n.Password) > 255) {
+			return fmt.Errorf("snell v6 psk must be 12 to 255 bytes")
+		}
+		n.Obfs = strings.ToLower(strings.TrimSpace(n.Obfs))
+		if n.SnellVersion == 4 && n.Obfs != "" && n.Obfs != "http" && n.Obfs != "tls" {
+			return fmt.Errorf("snell v4 obfs must be http or tls")
+		}
+		n.SnellMode = strings.ToLower(strings.TrimSpace(n.SnellMode))
+		if n.SnellVersion == 6 && n.SnellMode != "" && n.SnellMode != "default" && n.SnellMode != "unshaped" && n.SnellMode != "unsafe-raw" {
+			return fmt.Errorf("snell v6 mode must be default, unshaped or unsafe-raw")
+		}
+	case "tuic":
+		if strings.TrimSpace(n.UUID) == "" || strings.TrimSpace(n.Password) == "" {
+			return fmt.Errorf("tuic node requires uuid and password")
+		}
+		if !n.TLS {
+			return fmt.Errorf("tuic node requires TLS")
+		}
+		n.CongestionControl = strings.ToLower(strings.TrimSpace(n.CongestionControl))
+		if n.CongestionControl != "" && n.CongestionControl != "cubic" && n.CongestionControl != "new_reno" && n.CongestionControl != "bbr" {
+			return fmt.Errorf("invalid tuic congestion_control")
+		}
+		n.UDPRelayMode = strings.ToLower(strings.TrimSpace(n.UDPRelayMode))
+		if n.UDPRelayMode != "" && n.UDPRelayMode != "native" && n.UDPRelayMode != "quic" {
+			return fmt.Errorf("invalid tuic udp_relay_mode")
+		}
+	case "ssh":
+		if strings.TrimSpace(n.Password) == "" && strings.TrimSpace(n.PrivateKey) == "" {
+			return fmt.Errorf("ssh node requires password or private_key")
+		}
 	}
 	if n.Type == "naive" {
 		if strings.TrimSpace(n.Username) == "" || strings.TrimSpace(n.Password) == "" {
@@ -78,7 +143,7 @@ func validateNode(n *Node) error {
 		if n.ServerName != "" && !isDNSHostname(n.ServerName) {
 			return fmt.Errorf("NaiveProxy SNI must be a hostname")
 		}
-	} else {
+	} else if n.Type != "socks" && n.Type != "http" && n.Type != "snell" && n.Type != "tuic" && n.Type != "ssh" {
 		n.Transport = normalizeTransport(n.Transport)
 		if n.Transport != "" {
 			validTransports := map[string]bool{"http": true, "ws": true, "quic": true, "grpc": true, "httpupgrade": true}
@@ -94,6 +159,129 @@ func validateNode(n *Node) error {
 		}
 	}
 	return nil
+}
+
+func storeWithNode(s Store, n Node) Store {
+	nodes := make([]Node, 0, len(s.Nodes)+1)
+	replaced := false
+	for _, existing := range s.Nodes {
+		if existing.ID == n.ID && n.ID != "" {
+			nodes = append(nodes, n)
+			replaced = true
+		} else {
+			nodes = append(nodes, existing)
+		}
+	}
+	if !replaced {
+		nodes = append(nodes, n)
+	}
+	s.Nodes = nodes
+	return s
+}
+
+func validateNodeDetour(n Node, s Store) error {
+	detour := strings.TrimSpace(n.Detour)
+	if detour == "" {
+		return nil
+	}
+	if n.ID != "" && detour == n.ID {
+		return fmt.Errorf("node detour cannot reference itself")
+	}
+	if detour == "direct" || detour == "block" || detour == failoverOutboundTag {
+		return fmt.Errorf("reserved detour target: %s", detour)
+	}
+	temp := storeWithNode(s, n)
+	enabledNodes := make(map[string]Node, len(temp.Nodes))
+	for _, item := range temp.Nodes {
+		if item.Enabled {
+			enabledNodes[item.ID] = item
+		}
+	}
+	groups := make(map[string]StrategyGroup, len(temp.StrategyGroups))
+	for _, group := range temp.StrategyGroups {
+		groups[group.ID] = group
+	}
+	var walk func(tag string, hops int, onStack map[string]bool) error
+	walk = func(tag string, hops int, onStack map[string]bool) error {
+		if onStack[tag] {
+			return fmt.Errorf("detour cycle detected")
+		}
+		if node, ok := enabledNodes[tag]; ok {
+			if hops > maxDetourDepth {
+				return fmt.Errorf("detour chain exceeds max depth %d", maxDetourDepth)
+			}
+			next := strings.TrimSpace(node.Detour)
+			if next == "" {
+				return nil
+			}
+			onStack[tag] = true
+			err := walk(next, hops+1, onStack)
+			delete(onStack, tag)
+			return err
+		}
+		if group, ok := groups[tag]; ok {
+			enabledMembers := 0
+			onStack[tag] = true
+			defer delete(onStack, tag)
+			for _, memberID := range group.NodeIDs {
+				if _, ok := enabledNodes[memberID]; !ok {
+					continue
+				}
+				enabledMembers++
+				if err := walk(memberID, hops, onStack); err != nil {
+					return err
+				}
+			}
+			if enabledMembers == 0 {
+				return fmt.Errorf("detour strategy %q has no enabled nodes", group.Name)
+			}
+			return nil
+		}
+		return fmt.Errorf("detour target %q is disabled or does not exist", tag)
+	}
+	onStack := map[string]bool{}
+	if n.ID != "" {
+		onStack[n.ID] = true
+	}
+	if err := walk(detour, 2, onStack); err != nil {
+		return err
+	}
+	needsUDP := n.Type == "hysteria2" || n.Type == "tuic" || (n.Type == "naive" && n.Transport == "quic")
+	if needsUDP && udpOutboundCannotRelay(temp, detour) {
+		return fmt.Errorf("upstream detour cannot relay UDP for %s node", n.Type)
+	}
+	return nil
+}
+
+func validateAllNodeDetours(s Store) error {
+	for _, node := range s.Nodes {
+		if !node.Enabled || strings.TrimSpace(node.Detour) == "" {
+			continue
+		}
+		if err := validateNodeDetour(node, s); err != nil {
+			return fmt.Errorf("node %q: %w", node.Name, err)
+		}
+	}
+	return nil
+}
+
+func detourDependents(s Store, targetIDs map[string]bool) []string {
+	var names []string
+	for _, node := range s.Nodes {
+		detour := strings.TrimSpace(node.Detour)
+		if !node.Enabled || detour == "" || targetIDs[node.ID] {
+			continue
+		}
+		if targetIDs[detour] {
+			name := strings.TrimSpace(node.Name)
+			if name == "" {
+				name = node.ID
+			}
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	return names
 }
 
 // clearNaiveInsecure drops the insecure flag from NaiveProxy nodes, since

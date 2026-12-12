@@ -15,6 +15,7 @@ func setupAPITest(t *testing.T, initial Store) {
 	oldRestart, oldReloadProxy, oldFetch, oldReload, oldProxyRunning, oldProxyPort, oldTProxyPort, oldTProxyEnabled := restartProxyFn, reloadProxyFn, fetchSubscriptionFn, reloadGatewayFn, proxyRunningFn, getProxyPort(), tproxyPort, tproxyEnabled
 	oldGatewayPath, oldGatewayStatePath := gatewayPath, gatewayStatePath
 	oldBackupDir, oldCoreUploadDir, oldUpdateCorePath := backupDir, coreUploadDir, updateCorePath
+	oldNativeNaiveFn := singBoxSupportsNativeNaiveFn
 	dir := t.TempDir()
 	dbPath = filepath.Join(dir, "armwall.db")
 	dataPath = filepath.Join(dir, "store.json")
@@ -31,12 +32,14 @@ func setupAPITest(t *testing.T, initial Store) {
 	restartProxyFn = func() error { return nil }
 	reloadProxyFn = func(bool, bool) error { return nil }
 	proxyRunningFn = func() bool { return true }
+	singBoxSupportsNativeNaiveFn = func() bool { return false }
 	t.Cleanup(func() {
 		dbPath, dataPath, configPath, macACLPath, naiveConfigDir, logDir, ruleDataDir = oldDB, oldData, oldConfig, oldMACACL, oldNaiveConfigDir, oldLogDir, oldRuleDataDir
 		restartProxyFn, reloadProxyFn, fetchSubscriptionFn, reloadGatewayFn, proxyRunningFn, tproxyPort, tproxyEnabled = oldRestart, oldReloadProxy, oldFetch, oldReload, oldProxyRunning, oldTProxyPort, oldTProxyEnabled
 		setProxyPort(oldProxyPort)
 		gatewayPath, gatewayStatePath = oldGatewayPath, oldGatewayStatePath
 		backupDir, coreUploadDir, updateCorePath = oldBackupDir, oldCoreUploadDir, oldUpdateCorePath
+		singBoxSupportsNativeNaiveFn = oldNativeNaiveFn
 	})
 	if err := save(initial); err != nil {
 		t.Fatal(err)

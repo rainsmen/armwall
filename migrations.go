@@ -3,6 +3,7 @@ package main
 import (
 	"fmt"
 	"log"
+	"strings"
 )
 
 func migrateLegacy(s Store) Store {
@@ -82,6 +83,46 @@ func normalizeStore(s *Store) {
 	for i := range s.ACLRules {
 		if !existingOutbounds[s.ACLRules[i].Outbound] && s.ACLRules[i].Outbound != "block" {
 			s.ACLRules[i].Enabled = false
+		}
+	}
+	// Disable downstream chained nodes whose detour target is missing or disabled,
+	// preserving Detour so they never silently fall back to direct egress.
+	for {
+		enabledNodes := make(map[string]bool, len(s.Nodes))
+		for _, node := range s.Nodes {
+			if node.Enabled {
+				enabledNodes[node.ID] = true
+			}
+		}
+		enabledOutbounds := make(map[string]bool, len(enabledNodes)+len(s.StrategyGroups))
+		for id := range enabledNodes {
+			enabledOutbounds[id] = true
+		}
+		for _, group := range s.StrategyGroups {
+			for _, id := range group.NodeIDs {
+				if enabledNodes[id] {
+					enabledOutbounds[group.ID] = true
+					break
+				}
+			}
+		}
+		changed := false
+		for i := range s.Nodes {
+			detour := strings.TrimSpace(s.Nodes[i].Detour)
+			if s.Nodes[i].Enabled && detour != "" && (!enabledOutbounds[detour] || detour == s.Nodes[i].ID) {
+				s.Nodes[i].Enabled = false
+				changed = true
+			}
+		}
+		if !changed {
+			break
+		}
+	}
+	selectedOK = false
+	for _, node := range s.Nodes {
+		if node.ID == s.SelectedNode && node.Enabled {
+			selectedOK = true
+			break
 		}
 	}
 	normalizeFailoverSettings(&s.Failover, existingNodes)

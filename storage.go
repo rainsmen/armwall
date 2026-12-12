@@ -119,6 +119,13 @@ func loadDB() (Store, error) {
 			s.ProxyPort, _ = strconv.Atoi(v)
 		case "selected_node":
 			s.SelectedNode = v
+		case "prefer_external_naive":
+			enabled, err := strconv.ParseBool(v)
+			if err != nil {
+				rows.Close()
+				return s, err
+			}
+			s.PreferExternalNaive = enabled
 		case "update_hours":
 			s.UpdateHours, _ = strconv.Atoi(v)
 		case "log_level":
@@ -254,7 +261,7 @@ func saveDB(s Store) error {
 	forceProxyDomains, _ := json.Marshal(s.ForceProxyDomains)
 	failoverSettings, _ := json.Marshal(s.Failover)
 	s.Revision++
-	settings := map[string]string{"revision": strconv.FormatInt(s.Revision, 10), "schema_version": strconv.Itoa(s.SchemaVersion), "mode": s.Mode, "proxy_port": strconv.Itoa(s.ProxyPort), "selected_node": s.SelectedNode, "update_hours": strconv.Itoa(s.UpdateHours), "log_level": s.LogLevel, "rule_update_hours": strconv.Itoa(s.RuleUpdateHours), "rule_backups": string(backups), "rule_settings": string(ruleSettings), "strategy_groups": string(groups), "tcp_outbound": s.TCPOutbound, "udp_outbound": s.UDPOutbound, "acl_rules": string(aclRules), "dns": string(dnsSettings), "ad_block_enabled": strconv.FormatBool(boolValue(s.AdBlockEnabled, true)), "force_proxy_domains": string(forceProxyDomains), "failover": string(failoverSettings)}
+	settings := map[string]string{"revision": strconv.FormatInt(s.Revision, 10), "schema_version": strconv.Itoa(s.SchemaVersion), "mode": s.Mode, "proxy_port": strconv.Itoa(s.ProxyPort), "selected_node": s.SelectedNode, "prefer_external_naive": strconv.FormatBool(s.PreferExternalNaive), "update_hours": strconv.Itoa(s.UpdateHours), "log_level": s.LogLevel, "rule_update_hours": strconv.Itoa(s.RuleUpdateHours), "rule_backups": string(backups), "rule_settings": string(ruleSettings), "strategy_groups": string(groups), "tcp_outbound": s.TCPOutbound, "udp_outbound": s.UDPOutbound, "acl_rules": string(aclRules), "dns": string(dnsSettings), "ad_block_enabled": strconv.FormatBool(boolValue(s.AdBlockEnabled, true)), "force_proxy_domains": string(forceProxyDomains), "failover": string(failoverSettings)}
 	for k, v := range settings {
 		if _, err = tx.Exec("INSERT INTO settings(key,value) VALUES(?,?)", k, v); err != nil {
 			return err

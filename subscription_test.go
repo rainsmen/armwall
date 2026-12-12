@@ -380,3 +380,46 @@ func TestNaiveNodeAPIRejectsInsecure(t *testing.T) {
 		t.Fatalf("insecure NaiveProxy node accepted: status=%d body=%s", recorder.Code, recorder.Body.String())
 	}
 }
+
+func TestParseAndReconcileNewProtocolsAndDetourPreservation(t *testing.T) {
+	links := strings.Join([]string{
+		"socks5://u1:p1@home.example:1080?disable_udp=1#HomeSocks",
+		"https://u2:p2@caddy.example:443?sni=caddy.example#CaddyHTTPS",
+		"tuic://11111111-1111-1111-1111-111111111111:secret@tuic.example:8443?congestion_control=bbr&udp_relay_mode=native&alpn=h3#TuicNode",
+	}, "\n")
+	parsed := parseSubscription(links)
+	if len(parsed) != 3 {
+		t.Fatalf("expected 3 parsed nodes, got %d: %+v", len(parsed), parsed)
+	}
+	if parsed[0].Type != "socks" || !parsed[0].DisableUDP || parsed[0].Port != 1080 {
+		t.Fatalf("unexpected socks node: %+v", parsed[0])
+	}
+	if parsed[1].Type != "http" || !parsed[1].TLS || parsed[1].Username != "u2" {
+		t.Fatalf("unexpected https node: %+v", parsed[1])
+	}
+	if parsed[2].Type != "tuic" || parsed[2].CongestionControl != "bbr" || parsed[2].UDPRelayMode != "native" || !parsed[2].TLS {
+		t.Fatalf("unexpected tuic node: %+v", parsed[2])
+	}
+
+	// Reconcile preserves Detour, DisableUDP, NaiveBridgePort and keeps node ID stable.
+	sub := Subscription{ID: "sub-1", Name: "Sub"}
+	first := reconcileSubscriptionNodes(nil, []Node{{Type: "naive", Server: "n.example", Port: 443, Username: "u", Password: "p"}}, sub)
+	first[0].Detour = "front-1"
+	first[0].NaiveBridgePort = 12500
+	second := reconcileSubscriptionNodes(first, []Node{{Type: "naive", Server: "n.example", Port: 443, Username: "u", Password: "p"}}, sub)
+	if second[0].ID != first[0].ID || second[0].Detour != "front-1" || second[0].NaiveBridgePort != 12500 {
+		t.Fatalf("reconcile lost local chain state: %+v", second[0])
+	}
+
+	// normalizeStore auto-disables downstream when upstream vanishes, without clearing Detour.
+	s := Store{
+		SelectedNode: "child",
+		Nodes: []Node{
+			{ID: "child", Name: "Child", Type: "http", Server: "c.example", Port: 443, Detour: "removed-front", Enabled: true},
+		},
+	}
+	normalizeStore(&s)
+	if s.Nodes[0].Enabled || s.Nodes[0].Detour != "removed-front" || s.SelectedNode != "" {
+		t.Fatalf("normalizeStore did not safely disable orphan chained node: %+v (selected=%q)", s.Nodes[0], s.SelectedNode)
+	}
+}

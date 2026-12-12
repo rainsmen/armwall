@@ -248,7 +248,7 @@ func proxyNodeBypassTargets(s Store) (domains []string, cidrs []string) {
 		domains = append(domains, host)
 	}
 	for _, n := range s.Nodes {
-		if !n.Enabled {
+		if !n.Enabled || strings.TrimSpace(n.Detour) != "" {
 			continue
 		}
 		server := strings.TrimSpace(n.Server)
@@ -329,41 +329,64 @@ func failoverChain(s Store) []string {
 	return chain
 }
 
-// udpOutboundCannotRelay reports whether an outbound can never carry UDP
-// datagrams: naive nodes are exposed through a local SOCKS bridge that rejects
-// UDP ASSOCIATE, so QUIC would be black-holed instead of failing fast.
+// udpOutboundCannotRelay reports whether an outbound (or any hop in its detour
+// chain) can never carry UDP datagrams: naive, HTTP (1.14), SSH, and UDP-disabled
+// SOCKS5 outbounds cannot relay UDP, so QUIC is blocked to fail fast.
 func udpOutboundCannotRelay(s Store, tag string) bool {
-	if tag == "" || tag == "direct" || tag == "block" {
+	return udpOutboundCannotRelayVisited(s, tag, map[string]bool{})
+}
+
+func nodeCannotRelayUDPSelf(n Node) bool {
+	return n.Type == "naive" || n.Type == "http" || n.Type == "ssh" || (n.Type == "socks" && n.DisableUDP)
+}
+
+func udpOutboundCannotRelayVisited(s Store, tag string, visited map[string]bool) bool {
+	if tag == "" || tag == "direct" || tag == "block" || visited[tag] {
 		return false
 	}
+	visited[tag] = true
+	defer delete(visited, tag)
 	if tag == failoverOutboundTag {
 		chain := failoverChain(s)
 		for _, id := range chain {
-			for _, n := range s.Nodes {
-				if n.ID == id && n.Enabled && n.Type != "naive" {
-					return false
-				}
+			if !udpOutboundCannotRelayVisited(s, id, visited) {
+				return false
 			}
 		}
 		return len(chain) > 0
 	}
 	for _, n := range s.Nodes {
-		if n.ID == tag {
-			return n.Enabled && n.Type == "naive"
+		if n.ID != tag {
+			continue
 		}
+		if !n.Enabled {
+			return false
+		}
+		if nodeCannotRelayUDPSelf(n) {
+			return true
+		}
+		if detour := strings.TrimSpace(n.Detour); detour != "" {
+			return udpOutboundCannotRelayVisited(s, detour, visited)
+		}
+		return false
 	}
 	for _, group := range s.StrategyGroups {
 		if group.ID != tag {
 			continue
 		}
+		enabledCount := 0
 		for _, id := range group.NodeIDs {
 			for _, n := range s.Nodes {
-				if n.ID == id && n.Enabled && n.Type != "naive" {
-					return false
+				if n.ID == id && n.Enabled {
+					enabledCount++
+					if !udpOutboundCannotRelayVisited(s, id, visited) {
+						return false
+					}
+					break
 				}
 			}
 		}
-		return len(group.NodeIDs) > 0
+		return enabledCount > 0
 	}
 	return false
 }
@@ -495,10 +518,248 @@ func naiveConfigFingerprint(s Store) []byte {
 	return hash.Sum(nil)
 }
 
+func applyDialTarget(o map[string]any, n Node) {
+	if detour := strings.TrimSpace(n.Detour); detour != "" {
+		// Upstream proxy resolves the landing hostname remotely, preventing DNS
+		// poisoning or loops with remote-dns.
+		o["detour"] = detour
+		return
+	}
+	o["domain_resolver"] = "direct-dns"
+}
+
+func buildNodeTLS(n Node) map[string]any {
+	serverName := n.ServerName
+	if serverName == "" {
+		serverName = n.Server
+	}
+	tls := map[string]any{"enabled": true, "server_name": serverName, "insecure": n.Insecure}
+	if n.ALPN != "" {
+		tls["alpn"] = strings.Split(n.ALPN, ",")
+	}
+	if n.Fingerprint != "" {
+		tls["utls"] = map[string]any{"enabled": true, "fingerprint": n.Fingerprint}
+	}
+	if n.RealityPublicKey != "" {
+		if n.Fingerprint == "" {
+			tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
+		}
+		reality := map[string]any{"enabled": true, "public_key": n.RealityPublicKey}
+		if n.RealityShortID != "" {
+			reality["short_id"] = n.RealityShortID
+		}
+		tls["reality"] = reality
+	}
+	return tls
+}
+
+func splitNonEmptyLines(raw string) []string {
+	var lines []string
+	for _, line := range strings.Split(raw, "\n") {
+		line = strings.TrimSpace(line)
+		if line != "" {
+			lines = append(lines, line)
+		}
+	}
+	return lines
+}
+
+func buildNativeNaiveOutbound(n Node) map[string]any {
+	o := map[string]any{
+		"type":            "naive",
+		"tag":             n.ID,
+		"server":          n.Server,
+		"server_port":     n.Port,
+		"domain_resolver": "direct-dns",
+	}
+	if detour := strings.TrimSpace(n.Detour); detour != "" {
+		o["detour"] = detour
+	}
+	if n.Username != "" {
+		o["username"] = n.Username
+	}
+	if n.Password != "" {
+		o["password"] = n.Password
+	}
+	if n.Transport == "quic" {
+		o["quic"] = true
+	}
+	serverName := strings.TrimSpace(n.ServerName)
+	if serverName == "" {
+		serverName = n.Server
+	}
+	// sing-box v1.14.x naive outbound rejects insecure, alpn, utls, and reality
+	// TLS fields, so build a minimal TLS block instead of calling buildNodeTLS.
+	o["tls"] = map[string]any{
+		"enabled":     true,
+		"server_name": serverName,
+	}
+	return o
+}
+
+func buildNodeOutbound(n Node, naivePort int, nativeNaive bool) map[string]any {
+	if n.Type == "naive" {
+		if nativeNaive {
+			return buildNativeNaiveOutbound(n)
+		}
+		return map[string]any{"type": "socks", "tag": n.ID, "server": "127.0.0.1", "server_port": naivePort, "domain_resolver": "direct-dns"}
+	}
+	o := map[string]any{"type": n.Type, "tag": n.ID, "server": n.Server, "server_port": n.Port}
+	applyDialTarget(o, n)
+	switch n.Type {
+	case "socks":
+		o["version"] = "5"
+		if n.Username != "" {
+			o["username"] = n.Username
+		}
+		if n.Password != "" {
+			o["password"] = n.Password
+		}
+		if n.DisableUDP {
+			o["network"] = "tcp"
+		}
+		return o
+	case "http":
+		if n.Username != "" {
+			o["username"] = n.Username
+		}
+		if n.Password != "" {
+			o["password"] = n.Password
+		}
+		if n.Path != "" {
+			o["path"] = n.Path
+		}
+		if n.Host != "" {
+			o["headers"] = map[string]any{"Host": n.Host}
+		}
+		if n.TLS {
+			o["tls"] = buildNodeTLS(n)
+		}
+		return o
+	case "snell":
+		ver := n.SnellVersion
+		if ver == 0 {
+			ver = 4
+		}
+		o["psk"] = n.Password
+		o["version"] = ver
+		if ver == 4 {
+			if n.Obfs != "" {
+				o["obfs_mode"] = n.Obfs
+			}
+			if n.Host != "" {
+				o["obfs_host"] = n.Host
+			}
+		} else if ver == 6 && n.SnellMode != "" {
+			o["mode"] = n.SnellMode
+		}
+		if n.SnellReuse != nil {
+			o["reuse"] = *n.SnellReuse
+		}
+		return o
+	case "tuic":
+		o["uuid"] = n.UUID
+		o["password"] = n.Password
+		if n.CongestionControl != "" {
+			o["congestion_control"] = n.CongestionControl
+		}
+		if n.UDPRelayMode != "" {
+			o["udp_relay_mode"] = n.UDPRelayMode
+		}
+		if n.ZeroRTTHandshake {
+			o["zero_rtt_handshake"] = true
+		}
+		o["tls"] = buildNodeTLS(n)
+		return o
+	case "ssh":
+		if n.Username != "" {
+			o["user"] = n.Username
+		}
+		if n.Password != "" {
+			o["password"] = n.Password
+		}
+		if n.PrivateKey != "" {
+			o["private_key"] = n.PrivateKey
+		}
+		if n.PrivateKeyPassphrase != "" {
+			o["private_key_passphrase"] = n.PrivateKeyPassphrase
+		}
+		if keys := splitNonEmptyLines(n.HostKey); len(keys) > 0 {
+			o["host_key"] = keys
+		}
+		return o
+	}
+	if n.UUID != "" {
+		o["uuid"] = n.UUID
+	}
+	if n.Password != "" {
+		o["password"] = n.Password
+	}
+	if n.Username != "" {
+		o["username"] = n.Username
+	}
+	if n.Type == "vmess" {
+		security := n.Security
+		if security == "" {
+			security = "auto"
+		}
+		o["security"] = security
+		if n.AlterID > 0 {
+			o["alter_id"] = n.AlterID
+		}
+	} else if n.Method != "" {
+		o["method"] = n.Method
+	}
+	if n.Type == "shadowsocks" && n.Plugin != "" {
+		o["plugin"] = n.Plugin
+		if n.PluginOpts != "" {
+			o["plugin_opts"] = n.PluginOpts
+		}
+	}
+	if n.Type == "hysteria2" {
+		if n.Obfs != "" {
+			o["obfs"] = map[string]any{"type": n.Obfs, "password": n.ObfsPassword}
+		}
+		if n.UpMbps > 0 {
+			o["up_mbps"] = n.UpMbps
+		}
+		if n.DownMbps > 0 {
+			o["down_mbps"] = n.DownMbps
+		}
+	}
+	if n.Flow != "" {
+		o["flow"] = n.Flow
+	}
+	if n.Transport != "" && n.Transport != "tcp" && n.Transport != "none" {
+		tr := map[string]any{"type": n.Transport}
+		if n.Transport == "grpc" {
+			serviceName := n.ServiceName
+			if serviceName == "" {
+				serviceName = strings.TrimPrefix(n.Path, "/")
+			}
+			if serviceName != "" {
+				tr["service_name"] = serviceName
+			}
+		} else if n.Path != "" {
+			tr["path"] = n.Path
+		}
+		if n.Host != "" {
+			tr["headers"] = map[string]any{"Host": n.Host}
+		}
+		o["transport"] = tr
+	}
+	if n.TLS {
+		o["tls"] = buildNodeTLS(n)
+	}
+	return o
+}
+
 func config(s Store) map[string]any {
+	nativeNaive := useNativeNaiveOutbound(s)
 	outs := []any{map[string]any{"type": "direct", "tag": "direct", "domain_resolver": "direct-dns"}, map[string]any{"type": "block", "tag": "block"}}
+	naiveList := naiveBindings(s)
 	naivePorts := map[string]int{}
-	for _, binding := range naiveBindings(s) {
+	for _, binding := range naiveList {
 		naivePorts[binding.Node.ID] = binding.Port
 	}
 	nodeTags := map[string]bool{}
@@ -508,97 +769,9 @@ func config(s Store) map[string]any {
 		}
 		nodeTags[n.ID] = true
 		// Proxy outbounds resolve their own upstream server hostname via
-		// direct-dns so dialing a backup node cannot deadlock on remote-dns
-		// (which detours through the proxy itself) when the primary node fails.
-		if n.Type == "naive" {
-			outs = append(outs, map[string]any{"type": "socks", "tag": n.ID, "server": "127.0.0.1", "server_port": naivePorts[n.ID], "domain_resolver": "direct-dns"})
-			continue
-		}
-		o := map[string]any{"type": n.Type, "tag": n.ID, "server": n.Server, "server_port": n.Port, "domain_resolver": "direct-dns"}
-		if n.UUID != "" {
-			o["uuid"] = n.UUID
-		}
-		if n.Password != "" {
-			o["password"] = n.Password
-		}
-		if n.Username != "" {
-			o["username"] = n.Username
-		}
-		if n.Type == "vmess" {
-			security := n.Security
-			if security == "" {
-				security = "auto"
-			}
-			o["security"] = security
-			if n.AlterID > 0 {
-				o["alter_id"] = n.AlterID
-			}
-		} else if n.Method != "" {
-			o["method"] = n.Method
-		}
-		if n.Type == "shadowsocks" && n.Plugin != "" {
-			o["plugin"] = n.Plugin
-			if n.PluginOpts != "" {
-				o["plugin_opts"] = n.PluginOpts
-			}
-		}
-		if n.Type == "hysteria2" {
-			if n.Obfs != "" {
-				o["obfs"] = map[string]any{"type": n.Obfs, "password": n.ObfsPassword}
-			}
-			if n.UpMbps > 0 {
-				o["up_mbps"] = n.UpMbps
-			}
-			if n.DownMbps > 0 {
-				o["down_mbps"] = n.DownMbps
-			}
-		}
-		if n.Flow != "" {
-			o["flow"] = n.Flow
-		}
-		if n.Transport != "" && n.Transport != "tcp" && n.Transport != "none" {
-			tr := map[string]any{"type": n.Transport}
-			if n.Transport == "grpc" {
-				serviceName := n.ServiceName
-				if serviceName == "" {
-					serviceName = strings.TrimPrefix(n.Path, "/")
-				}
-				if serviceName != "" {
-					tr["service_name"] = serviceName
-				}
-			} else if n.Path != "" {
-				tr["path"] = n.Path
-			}
-			if n.Host != "" {
-				tr["headers"] = map[string]any{"Host": n.Host}
-			}
-			o["transport"] = tr
-		}
-		if n.TLS {
-			serverName := n.ServerName
-			if serverName == "" {
-				serverName = n.Server
-			}
-			tls := map[string]any{"enabled": true, "server_name": serverName, "insecure": n.Insecure}
-			if n.ALPN != "" {
-				tls["alpn"] = strings.Split(n.ALPN, ",")
-			}
-			if n.Fingerprint != "" {
-				tls["utls"] = map[string]any{"enabled": true, "fingerprint": n.Fingerprint}
-			}
-			if n.RealityPublicKey != "" {
-				if n.Fingerprint == "" {
-					tls["utls"] = map[string]any{"enabled": true, "fingerprint": "chrome"}
-				}
-				reality := map[string]any{"enabled": true, "public_key": n.RealityPublicKey}
-				if n.RealityShortID != "" {
-					reality["short_id"] = n.RealityShortID
-				}
-				tls["reality"] = reality
-			}
-			o["tls"] = tls
-		}
-		outs = append(outs, o)
+		// direct-dns (or delegate to their detour) so dialing a backup node
+		// cannot deadlock on remote-dns when the primary node fails.
+		outs = append(outs, buildNodeOutbound(n, naivePorts[n.ID], nativeNaive))
 	}
 	for _, group := range s.StrategyGroups {
 		if group.ID == "" || group.Name == "" {
@@ -650,6 +823,14 @@ func config(s Store) map[string]any {
 	tcpOutbound, udpOutbound := resolveOutbounds(s)
 	proxy := tcpOutbound
 	rules := []any{}
+	// Bridged landing naive connections must be handed directly to their detour
+	// at the very top (before sniff / private IP / geoip rules) so domain
+	// targets are resolved by the upstream hop without hitting remote-dns.
+	for _, binding := range naiveList {
+		if binding.BridgePort > 0 && strings.TrimSpace(binding.Node.Detour) != "" {
+			rules = append(rules, map[string]any{"inbound": []string{naiveBridgeTag(binding.Node.ID)}, "outbound": strings.TrimSpace(binding.Node.Detour)})
+		}
+	}
 	if s.DNS.Enabled {
 		rules = append(rules, map[string]any{"inbound": []string{"dns-in"}, "action": "hijack-dns"})
 	}
@@ -780,6 +961,18 @@ func config(s Store) map[string]any {
 	for _, binding := range macBindings {
 		inbounds = append(inbounds, map[string]any{"type": "tproxy", "tag": binding.Tag, "listen": "0.0.0.0", "listen_port": binding.Port})
 	}
+	for _, binding := range naiveList {
+		if binding.BridgePort > 0 && strings.TrimSpace(binding.Node.Detour) != "" {
+			inbounds = append(inbounds, map[string]any{
+				"type":             "direct",
+				"tag":              naiveBridgeTag(binding.Node.ID),
+				"listen":           "127.0.0.1",
+				"listen_port":      binding.BridgePort,
+				"override_address": binding.Node.Server,
+				"override_port":    binding.Node.Port,
+			})
+		}
+	}
 	level := s.LogLevel
 	if level == "" {
 		level = "info"
@@ -833,7 +1026,7 @@ func writeConfig(s Store) error {
 		return err
 	}
 	if _, udpOutbound := resolveOutbounds(s); s.Mode != "gfw" && udpOutboundCannotRelay(s, udpOutbound) {
-		log.Printf("warning: UDP outbound %q is a naive node and cannot relay UDP; UDP is blocked so clients fall back to TCP", udpOutbound)
+		log.Printf("warning: UDP outbound %q cannot relay UDP; UDP is blocked so clients fall back to TCP", udpOutbound)
 	}
 	if err := validateDNSSettings(&s.DNS); err != nil {
 		return err
@@ -904,7 +1097,7 @@ func writeConfig(s Store) error {
 	}
 	checker, lookErr := exec.LookPath("sing-box")
 	if lookErr == nil {
-		out, err := runCommandTimeout(5*time.Second, checker, "check", "-c", candidate)
+		out, err := runCommandTimeout(15*time.Second, checker, "check", "-c", candidate)
 		if err != nil {
 			return fmt.Errorf("invalid sing-box config: %s", strings.TrimSpace(string(out)))
 		}

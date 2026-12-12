@@ -172,3 +172,52 @@ func TestProxyPortConcurrentAccess(t *testing.T) {
 
 	wg.Wait()
 }
+
+func TestNaiveBridgePortAllocationPersistenceAndConflict(t *testing.T) {
+	oldProxy, oldBridge := naiveProxyPort, naiveBridgePort
+	naiveProxyPort, naiveBridgePort = 12000, 12500
+	t.Cleanup(func() { naiveProxyPort, naiveBridgePort = oldProxy, oldBridge })
+
+	s := Store{
+		ProxyPort: 11080,
+		Nodes: []Node{
+			{ID: "front", Type: "vless", Server: "front.example", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", Enabled: true},
+			{ID: "n1", Type: "naive", Server: "n1.example", Port: 443, Username: "u", Password: "p", Detour: "front", Enabled: true},
+			{ID: "n2", Type: "naive", Server: "n2.example", Port: 443, Username: "u", Password: "p", Enabled: true},
+		},
+	}
+	if err := assignNaivePorts(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Nodes[1].NaivePort != 12000 || s.Nodes[1].NaiveBridgePort != 12500 {
+		t.Fatalf("unexpected ports for chained naive: %+v", s.Nodes[1])
+	}
+	if s.Nodes[2].NaivePort != 12001 || s.Nodes[2].NaiveBridgePort != 0 {
+		t.Fatalf("direct naive should not get bridge port: %+v", s.Nodes[2])
+	}
+
+	// Clearing Detour reclaims NaiveBridgePort; changing Detour preserves NaiveBridgePort.
+	s.Nodes[1].Detour = "other-front"
+	if err := assignNaivePorts(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Nodes[1].NaiveBridgePort != 12500 {
+		t.Fatalf("bridge port changed on detour switch: %d", s.Nodes[1].NaiveBridgePort)
+	}
+	s.Nodes[1].Detour = ""
+	if err := assignNaivePorts(&s); err != nil {
+		t.Fatal(err)
+	}
+	if s.Nodes[1].NaiveBridgePort != 0 {
+		t.Fatalf("expected bridge port reclaimed when Detour cleared, got %d", s.Nodes[1].NaiveBridgePort)
+	}
+
+	// Conflict check rejects colliding bridge port.
+	conflict := Store{
+		ProxyPort: 12500,
+		Nodes:     []Node{{ID: "n1", Type: "naive", Server: "n1.example", Port: 443, Detour: "front", NaivePort: 12000, NaiveBridgePort: 12500, Enabled: true}},
+	}
+	if err := validateRuntimePorts(conflict); err == nil {
+		t.Fatal("expected bridge port conflict with ProxyPort")
+	}
+}

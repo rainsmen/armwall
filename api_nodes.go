@@ -186,7 +186,7 @@ func apiNode(w http.ResponseWriter, r *http.Request, s Store) {
 	} else {
 		n.ID = strings.TrimSpace(n.ID)
 		lowerID := strings.ToLower(n.ID)
-		if lowerID == "direct" || lowerID == "block" || lowerID == failoverOutboundTag || lowerID == "dns-in" || lowerID == "tproxy-in" || strings.HasPrefix(lowerID, "tproxy-mac-") {
+		if lowerID == "direct" || lowerID == "block" || lowerID == failoverOutboundTag || lowerID == "dns-in" || lowerID == "tproxy-in" || strings.HasPrefix(lowerID, "tproxy-mac-") || strings.HasPrefix(lowerID, "naive-bridge-") {
 			http.Error(w, "reserved node id", 400)
 			return
 		}
@@ -199,6 +199,10 @@ func apiNode(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	n.Enabled = true
 	n.SortOrder = len(s.Nodes)
+	if err := validateNodeDetour(n, s); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	s.Nodes = append(s.Nodes, n)
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
@@ -230,6 +234,10 @@ func apiNodeDelete(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	if !found {
 		http.Error(w, "node not found", 404)
+		return
+	}
+	if deps := detourDependents(s, map[string]bool{v.ID: true}); len(deps) > 0 {
+		http.Error(w, fmt.Sprintf("cannot delete node: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
 		return
 	}
 	if err := persistStore(s, true); err != nil {
@@ -270,6 +278,12 @@ func apiNodeUpdate(w http.ResponseWriter, r *http.Request, s Store) {
 	if n.ObfsPassword == "******" {
 		n.ObfsPassword = s.Nodes[index].ObfsPassword
 	}
+	if n.PrivateKey == "******" {
+		n.PrivateKey = s.Nodes[index].PrivateKey
+	}
+	if n.PrivateKeyPassphrase == "******" {
+		n.PrivateKeyPassphrase = s.Nodes[index].PrivateKeyPassphrase
+	}
 	n.SubscriptionID = previous.SubscriptionID
 	if strings.TrimSpace(n.Group) == "" {
 		n.Group = previous.Group
@@ -288,7 +302,25 @@ func apiNodeUpdate(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	n.SortOrder = previous.SortOrder
 	n.NaivePort = previous.NaivePort
+	n.NaiveBridgePort = previous.NaiveBridgePort
 	if err := validateNode(&n); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if previous.Enabled && !n.Enabled {
+		if deps := detourDependents(s, map[string]bool{n.ID: true}); len(deps) > 0 {
+			http.Error(w, fmt.Sprintf("cannot disable node: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
+			return
+		}
+	}
+	if n.Enabled {
+		if err := validateNodeDetour(n, s); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+	}
+	updated := storeWithNode(s, n)
+	if err := validateAllNodeDetours(updated); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
@@ -317,7 +349,13 @@ func apiNodeCopy(w http.ResponseWriter, r *http.Request, s Store) {
 			n.SubscriptionID = ""
 			n.Group = "手动节点"
 			n.Enabled = true
+			n.NaivePort = 0
+			n.NaiveBridgePort = 0
 			n.SortOrder = len(s.Nodes)
+			if err := validateNodeDetour(n, s); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
 			s.Nodes = append(s.Nodes, n)
 			if err := persistStore(s, true); err != nil {
 				http.Error(w, err.Error(), 500)
@@ -355,6 +393,22 @@ func apiNodeToggle(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "node not found", 404)
 		return
 	}
+	if !v.Enabled {
+		if deps := detourDependents(s, map[string]bool{v.ID: true}); len(deps) > 0 {
+			http.Error(w, fmt.Sprintf("cannot disable node: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
+			return
+		}
+	} else {
+		for _, node := range s.Nodes {
+			if node.ID == v.ID {
+				if err := validateNodeDetour(node, s); err != nil {
+					http.Error(w, err.Error(), 400)
+					return
+				}
+				break
+			}
+		}
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -390,6 +444,17 @@ func apiNodeBatchToggle(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "nodes not found", 404)
 		return
 	}
+	if !v.Enabled {
+		if deps := detourDependents(s, ids); len(deps) > 0 {
+			http.Error(w, fmt.Sprintf("cannot disable nodes: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
+			return
+		}
+	} else {
+		if err := validateAllNodeDetours(s); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -421,6 +486,10 @@ func apiNodeBatchDelete(w http.ResponseWriter, r *http.Request, s Store) {
 	s.Nodes = kept
 	if len(s.Nodes) == before {
 		http.Error(w, "nodes not found", 404)
+		return
+	}
+	if deps := detourDependents(s, ids); len(deps) > 0 {
+		http.Error(w, fmt.Sprintf("cannot delete nodes: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
 		return
 	}
 	if err := persistStore(s, true); err != nil {

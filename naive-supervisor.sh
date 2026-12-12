@@ -115,6 +115,32 @@ config_port(){
   grep -o '"listen": *"[^"]*"' "$1" 2>/dev/null | grep -o '[0-9]\+' | tail -n 1 || true
 }
 
+config_is_bridged(){
+  grep -Eq '"host-resolver-rules"[[:space:]]*:[[:space:]]*"MAP [^"]+ 127\.0\.0\.1"' "$1" 2>/dev/null
+}
+
+config_bridge_port(){
+  grep -o '"proxy": *"[^"]*"' "$1" 2>/dev/null | grep -o ':[0-9]\+"' | grep -o '[0-9]\+' | tail -n 1 || true
+}
+
+bridge_ready(){
+  bridge_port=$1
+  if [ -n "${ARMWALL_BRIDGE_CHECK_CMD:-}" ]; then
+    sh -c "$ARMWALL_BRIDGE_CHECK_CMD" >/dev/null 2>&1
+    return $?
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl is-active --quiet armwall-sing-box.service || return 1
+  fi
+  if command -v ss >/dev/null 2>&1; then
+    case "$bridge_port" in
+      ''|*[!0-9]*) ;;
+      *) ss -ltn "sport = :$bridge_port" 2>/dev/null | grep -q ":$bridge_port" || return 1 ;;
+    esac
+  fi
+  return 0
+}
+
 restart_instance(){
   pidfile=$(pidfile_for "$1")
   [ -r "$pidfile" ] || return 0
@@ -164,6 +190,13 @@ health_round(){
       fi
       eval "fail_$port=0 backoff_$port=0 skip_$port=0"
       continue
+    fi
+    if config_is_bridged "$config"; then
+      bridge_port=$(config_bridge_port "$config")
+      if ! bridge_ready "$bridge_port"; then
+        log "[HEALTH] Port $port bridged probe skipped (sing-box bridge not ready)"
+        continue
+      fi
     fi
     fail_count=$((fail_count + 1))
     log "[HEALTH] Port $port probe failed (HTTP $code, failure $fail_count/$MAX_FAILURES)"

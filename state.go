@@ -55,6 +55,8 @@ var tproxyPort = 11081
 
 var naiveProxyPort = 12000
 
+var naiveBridgePort = 12500
+
 func boolValue(value *bool, fallback bool) bool {
 	if value == nil {
 		return fallback

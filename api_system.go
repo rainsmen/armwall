@@ -31,8 +31,20 @@ func apiState(w http.ResponseWriter, r *http.Request) {
 		if s.Nodes[i].ObfsPassword != "" {
 			s.Nodes[i].ObfsPassword = "******"
 		}
+		if s.Nodes[i].PrivateKey != "" {
+			s.Nodes[i].PrivateKey = "******"
+		}
+		if s.Nodes[i].PrivateKeyPassphrase != "" {
+			s.Nodes[i].PrivateKeyPassphrase = "******"
+		}
 	}
-	json.NewEncoder(w).Encode(s)
+	json.NewEncoder(w).Encode(struct {
+		Store
+		SingBoxNativeNaive bool `json:"sing_box_native_naive"`
+	}{
+		Store:              s,
+		SingBoxNativeNaive: singBoxSupportsNativeNaiveFn(),
+	})
 }
 
 func apiServiceStatus(w http.ResponseWriter, r *http.Request) {
@@ -156,17 +168,34 @@ func apiSettings(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
-	var v struct{ ProxyPort int }
-	if decodeJSONBody(r, &v) != nil || v.ProxyPort < 1 || v.ProxyPort > 65535 {
+	var v struct {
+		ProxyPort           *int  `json:"proxyPort"`
+		PreferExternalNaive *bool `json:"preferExternalNaive"`
+	}
+	if decodeJSONBody(r, &v) != nil {
+		http.Error(w, "invalid json", 400)
+		return
+	}
+	if v.ProxyPort == nil && v.PreferExternalNaive == nil {
 		http.Error(w, "invalid port", 400)
 		return
 	}
-	reservedPorts := map[int]string{8080: "web", 9090: "clash api", 11081: "tproxy", 53: "dns", 22: "ssh"}
-	if name, conflict := reservedPorts[v.ProxyPort]; conflict {
-		http.Error(w, fmt.Sprintf("port %d conflicts with %s", v.ProxyPort, name), 400)
-		return
+	if v.ProxyPort != nil {
+		port := *v.ProxyPort
+		if port < 1 || port > 65535 {
+			http.Error(w, "invalid port", 400)
+			return
+		}
+		reservedPorts := map[int]string{8080: "web", 9090: "clash api", 11081: "tproxy", 53: "dns", 22: "ssh"}
+		if name, conflict := reservedPorts[port]; conflict {
+			http.Error(w, fmt.Sprintf("port %d conflicts with %s", port, name), 400)
+			return
+		}
+		s.ProxyPort = port
 	}
-	s.ProxyPort = v.ProxyPort
+	if v.PreferExternalNaive != nil {
+		s.PreferExternalNaive = *v.PreferExternalNaive
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return

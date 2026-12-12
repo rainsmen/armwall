@@ -168,40 +168,81 @@ func parseSubscription(raw string) []Node {
 		if err != nil || u.Hostname() == "" {
 			continue
 		}
-		if u.Scheme != "vless" && u.Scheme != "trojan" && u.Scheme != "hysteria2" && u.Scheme != "hy2" && u.Scheme != "anytls" && u.Scheme != "naive" && u.Scheme != "naive+https" && u.Scheme != "naive+quic" {
+		if u.Scheme != "vless" && u.Scheme != "trojan" && u.Scheme != "hysteria2" && u.Scheme != "hy2" && u.Scheme != "anytls" && u.Scheme != "naive" && u.Scheme != "naive+https" && u.Scheme != "naive+quic" && u.Scheme != "socks" && u.Scheme != "socks5" && u.Scheme != "http" && u.Scheme != "https" && u.Scheme != "tuic" {
+			continue
+		}
+		if (u.Scheme == "http" || u.Scheme == "https") && ((u.User == nil && u.Port() == "") || (u.Path != "" && u.Path != "/")) {
+			// Avoid treating arbitrary web URLs (e.g. https://example.com/path) as HTTP proxy nodes.
 			continue
 		}
 		nodeType := u.Scheme
-		if nodeType == "hy2" {
+		switch nodeType {
+		case "hy2":
 			nodeType = "hysteria2"
+		case "socks5":
+			nodeType = "socks"
+		case "https":
+			nodeType = "http"
 		}
 		naiveTransport := ""
 		if strings.HasPrefix(nodeType, "naive+") {
 			naiveTransport = strings.TrimPrefix(nodeType, "naive+")
 			nodeType = "naive"
 		}
-		tlsEnabled := nodeType == "trojan" || nodeType == "hysteria2" || nodeType == "anytls" || nodeType == "naive"
+		tlsEnabled := nodeType == "trojan" || nodeType == "hysteria2" || nodeType == "anytls" || nodeType == "naive" || nodeType == "tuic" || u.Scheme == "https"
 		security := strings.ToLower(u.Query().Get("security"))
 		if security == "tls" || security == "reality" || u.Query().Get("tls") == "1" {
 			tlsEnabled = true
+		}
+		if nodeType == "socks" {
+			tlsEnabled = false
 		}
 		n := Node{ID: fmt.Sprintf("sub-%d", time.Now().UnixNano()), Name: u.Fragment, Type: nodeType, Server: u.Hostname(), TLS: tlsEnabled, Enabled: true, Transport: naiveTransport}
 		if p, err := strconv.Atoi(u.Port()); err == nil {
 			n.Port = p
 		}
 		if n.Port == 0 {
-			n.Port = 443
+			switch nodeType {
+			case "socks":
+				n.Port = 1080
+			case "http":
+				if u.Scheme == "http" && !tlsEnabled {
+					n.Port = 80
+				} else {
+					n.Port = 443
+				}
+			default:
+				n.Port = 443
+			}
 		}
 		if u.User != nil {
-			n.Password, _ = u.User.Password()
-			n.UUID = u.User.Username()
+			pw, hasPW := u.User.Password()
+			user := u.User.Username()
+			if nodeType == "socks" && !hasPW && user != "" {
+				if decoded, ok := decodeBase64(user); ok {
+					if idx := strings.Index(string(decoded), ":"); idx > 0 {
+						user = string(decoded)[:idx]
+						pw = string(decoded)[idx+1:]
+						hasPW = true
+					}
+				}
+			}
+			n.Password = pw
+			n.UUID = user
 			if n.Type == "trojan" || n.Type == "anytls" || n.Type == "hysteria2" {
-				n.Password = u.User.Username()
+				n.Password = user
+				n.UUID = ""
+			} else if n.Type == "socks" || n.Type == "http" {
+				n.Username = user
 				n.UUID = ""
 			}
 		}
 		n.ServerName = u.Query().Get("sni")
-		n.Insecure = u.Query().Get("insecure") == "1"
+		n.Insecure = u.Query().Get("insecure") == "1" || u.Query().Get("allow_insecure") == "1"
+		n.DisableUDP = u.Query().Get("disable_udp") == "1"
+		n.CongestionControl = u.Query().Get("congestion_control")
+		n.UDPRelayMode = u.Query().Get("udp_relay_mode")
+		n.ZeroRTTHandshake = u.Query().Get("zero_rtt_handshake") == "1" || u.Query().Get("zero_rtt") == "1"
 		if transport := u.Query().Get("type"); transport != "" {
 			n.Transport = normalizeTransport(transport)
 		}
@@ -280,6 +321,9 @@ func subscriptionNodeKey(node Node) string {
 	node.NameOverride = ""
 	node.GroupOverride = ""
 	node.NaivePort = 0
+	node.NaiveBridgePort = 0
+	node.Detour = ""
+	node.DisableUDP = false
 	node.SubscriptionID = ""
 	node.Enabled = false
 	node.SortOrder = 0
@@ -310,6 +354,9 @@ func reconcileSubscriptionNodes(existing, fetched []Node, sub Subscription) []No
 			fetched[i].NameOverride = matches[0].NameOverride
 			fetched[i].GroupOverride = matches[0].GroupOverride
 			fetched[i].NaivePort = matches[0].NaivePort
+			fetched[i].NaiveBridgePort = matches[0].NaiveBridgePort
+			fetched[i].Detour = matches[0].Detour
+			fetched[i].DisableUDP = matches[0].DisableUDP
 			if fetched[i].NameOverride != "" {
 				fetched[i].Name = fetched[i].NameOverride
 			}

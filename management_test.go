@@ -128,3 +128,38 @@ func TestLogPreviewIsBoundedAndExportIsComplete(t *testing.T) {
 		t.Fatalf("export status=%d size=%d disposition=%q", export.Code, export.Body.Len(), export.Header().Get("Content-Disposition"))
 	}
 }
+
+func TestConfigImportTwoPhaseDetourValidation(t *testing.T) {
+	setupAPITest(t, Store{Mode: "global", ProxyPort: 11080})
+
+	// Landing node appears BEFORE its upstream node in the imported JSON.
+	validStore := Store{
+		Mode:      "global",
+		ProxyPort: 11080,
+		Nodes: []Node{
+			{ID: "landing", Name: "Landing", Type: "http", Server: "land.example", Port: 443, TLS: true, Detour: "front", Enabled: true},
+			{ID: "front", Name: "Front", Type: "anytls", Server: "front.example", Port: 443, Password: "pw", TLS: true, Enabled: true},
+		},
+	}
+	archive, err := marshalConfigArchive(validStore)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := parseConfigArchive(archive); err != nil {
+		t.Fatalf("two-phase import should accept landing before front: %v", err)
+	}
+
+	// Cycle in imported store must be rejected.
+	cycleStore := Store{
+		Mode:      "global",
+		ProxyPort: 11080,
+		Nodes: []Node{
+			{ID: "a", Name: "A", Type: "anytls", Server: "a.example", Port: 443, Password: "pw", TLS: true, Detour: "b", Enabled: true},
+			{ID: "b", Name: "B", Type: "anytls", Server: "b.example", Port: 443, Password: "pw", TLS: true, Detour: "a", Enabled: true},
+		},
+	}
+	badArchive, _ := marshalConfigArchive(cycleStore)
+	if _, err := parseConfigArchive(badArchive); err == nil {
+		t.Fatal("expected cycle in imported archive to be rejected")
+	}
+}
