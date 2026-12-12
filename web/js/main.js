@@ -47,7 +47,12 @@ $("strategyManager").addEventListener("change", (event) => {
   pendingStrategySelection.set(id, select.value);
 });
 $("nodeForm").addEventListener("submit", saveNode);
-$("nodeType").addEventListener("change", updateNodeFields);
+$("nodeType").addEventListener("change", () => updateNodeFields(true));
+$("nodeTransport").addEventListener("input", () => {
+  if ($("nodeType").value === "naive") {
+    fillNodeDetourOptions($("nodeId").value, "naive", $("nodeTransport").value);
+  }
+});
 $("subscriptionForm").addEventListener("submit", saveSubscription);
 $("strategyForm").addEventListener("submit", saveStrategy);
 $("strategyMembers").addEventListener("change", () =>
@@ -73,7 +78,15 @@ $("configImportFile").addEventListener("change", async (event) => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
-    if (!confirm("确认导入此配置？当前配置会先自动备份。")) return;
+    if (
+      !(await showConfirmModal({
+        title: "导入配置",
+        message: "确认导入此配置？当前配置会先自动备份。",
+        confirmText: "确认导入",
+        danger: false,
+      }))
+    )
+      return;
     await request("/api/config/import", { method: "POST", body: data });
     toast("配置已导入");
     await loadState(false);
@@ -85,7 +98,37 @@ $("configImportFile").addEventListener("change", async (event) => {
   }
 });
 
+function initRoutingSubtabs() {
+  const panes = {
+    basic: $("routingPaneBasic"),
+    strategy: $("routingPaneStrategy"),
+    acl: $("routingPaneAcl"),
+    rules: $("routingPaneRules"),
+  };
+  document.querySelectorAll("[data-routing-tab]").forEach((btn) => {
+    btn.addEventListener("click", () => {
+      const target = btn.dataset.routingTab;
+      document.querySelectorAll("[data-routing-tab]").forEach((item) => {
+        const active = item === btn;
+        item.classList.toggle("active", active);
+        item.setAttribute("aria-selected", String(active));
+      });
+      Object.entries(panes).forEach(([key, pane]) => {
+        if (pane) pane.hidden = key !== target;
+      });
+    });
+  });
+}
+
+initTheme();
+initDrawers();
+initRowMenu();
+initRoutingSubtabs();
+initLogControls();
 renderSites();
+initActiveNodePicker();
+initFailoverBackupPicker();
+initNodeDetourPicker();
 initNodeDrag();
 loadState();
 startAutoRefresh();

@@ -5,13 +5,26 @@
     <meta name="viewport" content="width=device-width,initial-scale=1" />
     <title>ArmWall</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="/static/styles.css?v=20261125-1" />
+    <script>
+      (function () {
+        try {
+          var m = localStorage.getItem("armwallTheme") || "auto";
+          var d = window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches;
+          document.documentElement.dataset.themeMode = m;
+          document.documentElement.dataset.theme = m === "dark" || (m === "auto" && d) ? "dark" : "light";
+        } catch (e) {}
+      })();
+    </script>
+    <link rel="stylesheet" href="/static/styles.css?v=20261212-5" />
   </head>
   <body>
     <header class="topbar">
       <div class="brand">ArmWall <span>Armbian proxy gateway</span></div>
       <div class="top-status">
         <span id="connectionDot"></span><span id="connectionText">未连接</span>
+        <button id="themeToggle" class="top-token-btn" data-action="cycle-theme" type="button">
+          ◐ 主题: 自动
+        </button>
         <button class="top-token-btn" data-action="reset-token" type="button">
           清除 Token
         </button>
@@ -19,13 +32,34 @@
     </header>
     <div class="shell">
       <aside class="sidebar">
-        <button class="nav-item active" data-view="dashboard">概览</button>
-        <button class="nav-item" data-view="nodes">节点管理</button>
-        <button class="nav-item" data-view="subscriptions">订阅管理</button>
-        <button class="nav-item" data-view="routing">分流与 DNS</button>
-        <button class="nav-item" data-view="service">服务与组件</button>
-        <button class="nav-item" data-view="system">系统管理</button>
-        <button class="nav-item" data-view="logs">运行日志</button>
+        <button class="nav-item active" data-view="dashboard">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>
+          <span>概览</span>
+        </button>
+        <button class="nav-item" data-view="nodes">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="5" r="2.5"/><circle cx="5" cy="19" r="2.5"/><circle cx="19" cy="19" r="2.5"/><path d="M12 7.5v5M12 12.5 6.8 17M12 12.5 17.2 17"/></svg>
+          <span>节点管理</span>
+        </button>
+        <button class="nav-item" data-view="subscriptions">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 11a9 9 0 0 1 9 9"/><path d="M4 4a16 16 0 0 1 16 16"/><circle cx="5" cy="19" r="1.5"/></svg>
+          <span>订阅管理</span>
+        </button>
+        <button class="nav-item" data-view="routing">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M16 3h5v5"/><path d="M4 20 21 3"/><path d="M21 16v5h-5"/><path d="M15 15l6 6"/><path d="M4 4l5 5"/></svg>
+          <span>分流与 DNS</span>
+        </button>
+        <button class="nav-item" data-view="service">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="4" y="4" width="16" height="16" rx="2"/><rect x="9" y="9" width="6" height="6"/><path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"/></svg>
+          <span>服务与组件</span>
+        </button>
+        <button class="nav-item" data-view="system">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09A1.65 1.65 0 0 0 9 19.4a1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09A1.65 1.65 0 0 0 4.6 9a1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33H9a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51 1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82V9c.26.6.79 1 1.51 1H21a2 2 0 0 1 0 4h-.09c-.72 0-1.25.4-1.51 1Z"/></svg>
+          <span>系统管理</span>
+        </button>
+        <button class="nav-item" data-view="logs">
+          <svg class="nav-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8Z"/><path d="M14 2v6h6"/><path d="M8 13h8M8 17h5"/></svg>
+          <span>运行日志</span>
+        </button>
       </aside>
       <main class="content">
         <section id="dashboard" class="view active">
@@ -62,16 +96,47 @@
                 <p class="muted">选择后立即重载 sing-box 出站配置</p>
               </div>
               <div class="inline">
-                <select id="activeNode"></select
-                ><button class="btn primary" data-action="select-node">
+                <div id="activeNodePicker" class="search-picker node-picker">
+                  <input id="activeNode" type="hidden" />
+                  <button
+                    id="activeNodeTrigger"
+                    class="picker-trigger node-picker-trigger"
+                    type="button"
+                    aria-haspopup="listbox"
+                    aria-expanded="false"
+                    aria-controls="activeNodeMenu"
+                  >
+                    <span id="activeNodeLabel" class="picker-trigger-label node-picker-label">无可用节点</span>
+                    <span class="picker-caret node-picker-caret" aria-hidden="true">▾</span>
+                  </button>
+                  <div id="activeNodeMenu" class="picker-menu node-picker-menu" hidden>
+                    <div class="picker-search-wrap node-picker-search-wrap">
+                      <input
+                        id="activeNodeSearch"
+                        class="picker-search node-picker-search"
+                        type="search"
+                        placeholder="搜索节点名称、分组或协议..."
+                        autocomplete="off"
+                      />
+                    </div>
+                    <div id="activeNodeList" class="picker-list node-picker-list" role="listbox"></div>
+                    <div id="activeNodeEmpty" class="picker-empty" hidden>没有匹配节点</div>
+                  </div>
+                </div>
+                <button id="selectNodeBtn" class="btn primary" data-action="select-node">
                   切换节点
                 </button>
               </div>
             </div>
             <div id="failoverBanner" class="failover-banner" hidden></div>
             <div class="section-head">
-              <h2>网络测试</h2>
-              <span class="muted">通过当前代理测量访问延迟</span>
+              <div>
+                <h2>网络测试</h2>
+                <span class="muted">通过当前代理测量访问延迟</span>
+              </div>
+              <button class="btn secondary small" type="button" data-action="test-all-sites">
+                全部测试
+              </button>
             </div>
             <div class="site-grid" id="siteGrid"></div>
           </article>
@@ -103,12 +168,23 @@
                 >
                   切回主节点
                 </button>
+                <button
+                  id="failoverConfigToggle"
+                  class="btn secondary"
+                  type="button"
+                  aria-expanded="false"
+                  aria-controls="failoverFormWrap"
+                  data-action="toggle-failover-config"
+                >
+                  展开配置
+                </button>
               </div>
             </div>
             <div id="failoverSummary" class="failover-summary muted">
               未启用自动故障转移
             </div>
-            <form id="failoverForm">
+            <div id="failoverFormWrap" class="failover-form-wrap" hidden>
+              <form id="failoverForm">
               <div class="form-grid">
                 <label class="check-label">
                   <input id="failoverEnabled" type="checkbox" />启用自动故障转移
@@ -172,7 +248,33 @@
                     >
                   </div>
                   <div class="inline">
-                    <select id="failoverBackupAdd"></select>
+                    <div id="failoverBackupPicker" class="search-picker">
+                      <input id="failoverBackupAdd" type="hidden" />
+                      <button
+                        id="failoverBackupTrigger"
+                        class="picker-trigger"
+                        type="button"
+                        aria-haspopup="listbox"
+                        aria-expanded="false"
+                        aria-controls="failoverBackupMenu"
+                      >
+                        <span class="picker-trigger-label">选择备用节点</span>
+                        <span class="picker-caret" aria-hidden="true">▾</span>
+                      </button>
+                      <div id="failoverBackupMenu" class="picker-menu" hidden>
+                        <div class="picker-search-wrap">
+                          <input
+                            id="failoverBackupSearch"
+                            class="picker-search"
+                            type="search"
+                            placeholder="搜索备用节点..."
+                            autocomplete="off"
+                          />
+                        </div>
+                        <div id="failoverBackupList" class="picker-list" role="listbox"></div>
+                        <div id="failoverBackupEmpty" class="picker-empty" hidden>暂无可添加节点</div>
+                      </div>
+                    </div>
                     <button
                       class="btn secondary"
                       type="button"
@@ -192,7 +294,8 @@
                   保存故障转移设置
                 </button>
               </div>
-            </form>
+              </form>
+            </div>
             <div id="failoverEventsWrap" class="failover-events-wrap" hidden>
               <h3>最近切换记录</h3>
               <ul id="failoverEvents" class="failover-events"></ul>
@@ -263,26 +366,39 @@
               </button>
             </div>
           </article>
+          <article id="nodeSelectionBar" class="panel selection-bar" hidden>
+            <div class="selection-bar-info">
+              <strong id="nodeSelectionCount">已选 0 个节点</strong>
+            </div>
+            <div class="toolbar">
+              <button class="btn secondary small" data-action="batch-test" data-method="urltest">测试 URLTest</button>
+              <button class="btn secondary small" data-action="batch-test" data-method="tcp">测试 TCP</button>
+              <button class="btn secondary small" data-action="batch-enable">启用选中</button>
+              <button class="btn secondary small" data-action="batch-disable">停用选中</button>
+              <button class="btn danger small" data-action="batch-delete">删除选中</button>
+              <button class="btn secondary small" data-action="clear-node-selection">取消选择</button>
+            </div>
+          </article>
           <article class="panel table-panel">
             <div class="table-scroll">
-              <table>
+              <table class="nodes-table">
                 <thead>
                   <tr>
-                    <th class="drag-col" title="按住 ⋮⋮ 拖动调整顺序"></th>
-                    <th class="check-col">
+                    <th class="drag-col col-drag" title="拖动 ⋮⋮ 或按住节点行任意位置调整顺序"></th>
+                    <th class="check-col col-check">
                       <input
                         id="selectAllNodes"
                         type="checkbox"
                         aria-label="全选节点"
                       />
                     </th>
-                    <th>节点</th>
-                    <th>协议</th>
-                    <th>分组 / 来源</th>
-                    <th>服务器</th>
-                    <th>状态</th>
-                    <th class="delay" title="点击按延迟排序" data-action="sort-nodes-delay">延迟 ⬍</th>
-                    <th>操作</th>
+                    <th class="col-name">节点</th>
+                    <th class="col-proto">协议</th>
+                    <th class="col-group">分组 / 来源</th>
+                    <th class="col-server">服务器</th>
+                    <th class="col-status">状态</th>
+                    <th class="delay col-delay" title="点击按延迟排序" data-action="sort-nodes-delay">延迟 ⬍</th>
+                    <th class="col-actions">操作</th>
                   </tr>
                 </thead>
                 <tbody id="nodesTable"></tbody>
@@ -290,7 +406,7 @@
             </div>
             <div id="nodeEmpty" class="empty" hidden>没有匹配的节点</div>
           </article>
-          <article id="nodeEditor" class="panel editor" hidden>
+          <article id="nodeEditor" class="panel editor drawer" hidden>
             <div class="panel-head">
               <div>
                 <h2 id="nodeEditorTitle">添加节点</h2>
@@ -314,8 +430,42 @@
                     <option value="hysteria2">Hysteria2</option>
                     <option value="anytls">AnyTLS</option>
                     <option value="naive">NaiveProxy</option>
+                    <option value="socks">SOCKS5</option>
+                    <option value="http">HTTP / HTTPS</option>
+                    <option value="snell">Snell</option>
+                    <option value="tuic">TUIC (v5)</option>
+                    <option value="ssh">SSH</option>
                   </select></label
-                ><label
+                ><div class="form-field"
+                  ><span class="field-label">前置代理（链式）</span>
+                  <div id="nodeDetourPicker" class="search-picker">
+                    <input id="nodeDetour" type="hidden" />
+                    <button
+                      id="nodeDetourTrigger"
+                      class="picker-trigger"
+                      type="button"
+                      aria-haspopup="listbox"
+                      aria-expanded="false"
+                      aria-controls="nodeDetourMenu"
+                    >
+                      <span class="picker-trigger-label">直连（不使用前置）</span>
+                      <span class="picker-caret" aria-hidden="true">▾</span>
+                    </button>
+                    <div id="nodeDetourMenu" class="picker-menu" hidden>
+                      <div class="picker-search-wrap">
+                        <input
+                          id="nodeDetourSearch"
+                          class="picker-search"
+                          type="search"
+                          placeholder="搜索前置节点..."
+                          autocomplete="off"
+                        />
+                      </div>
+                      <div id="nodeDetourList" class="picker-list" role="listbox"></div>
+                      <div id="nodeDetourEmpty" class="picker-empty" hidden>没有可选前置节点</div>
+                    </div>
+                  </div>
+                </div><label
                   >分组<input
                     id="nodeGroup"
                     placeholder="例如：手动节点" /></label
@@ -328,25 +478,25 @@
                     max="65535"
                     value="443"
                     required /></label
-                ><label data-protocols="naive"
+                ><label data-protocols="naive socks http ssh"
                   >用户名<input id="nodeUsername" /></label
-                ><label data-protocols="vless vmess"
+                ><label data-protocols="vless vmess tuic"
                   >UUID<input id="nodeUUID" /></label
-                ><label data-protocols="trojan shadowsocks ss hysteria2 anytls naive"
-                  >密码<input id="nodePassword" /></label
-                ><label data-protocols="vless vmess trojan hysteria2 anytls naive"
+                ><label data-protocols="trojan shadowsocks ss hysteria2 anytls naive socks http snell tuic ssh"
+                  >密码 / PSK<input id="nodePassword" /></label
+                ><label data-protocols="vless vmess trojan hysteria2 anytls naive http tuic"
                   >TLS SNI<input id="nodeSNI" /></label
-                ><label data-protocols="vless vmess trojan"
-                  >HTTP Host<input id="nodeHost" /></label
-                ><label data-protocols="vless vmess trojan"
+                ><label data-protocols="vless vmess trojan http snell"
+                  >HTTP Host / 混淆域名<input id="nodeHost" /></label
+                ><label data-protocols="vless vmess trojan http"
                   >路径<input id="nodePath" /></label
-                ><label data-protocols="vless vmess trojan"
+                ><label data-protocols="vless vmess trojan naive"
                   >传输方式<input
                     id="nodeTransport"
-                    placeholder="ws / http / grpc" /></label
+                    placeholder="ws / http / grpc（naive: https / quic）" /></label
                 ><label data-protocols="vless vmess trojan"
                   >gRPC 服务名<input id="nodeServiceName" /></label
-                ><label data-protocols="vless vmess trojan hysteria2 anytls"
+                ><label data-protocols="vless vmess trojan hysteria2 anytls http tuic"
                   >ALPN<input id="nodeALPN" placeholder="h2,http/1.1" /></label
                 ><label data-protocols="vless"
                   >VLESS Flow<input id="nodeFlow" /></label
@@ -366,8 +516,8 @@
                   >Reality 公钥<input id="nodeRealityPublicKey" /></label
                 ><label data-protocols="vless"
                   >Reality Short ID<input id="nodeRealityShortID" /></label
-                ><label data-protocols="hysteria2"
-                  >混淆类型<input id="nodeObfs" placeholder="salamander" /></label
+                ><label data-protocols="hysteria2 snell"
+                  >混淆类型<input id="nodeObfs" placeholder="salamander / http / tls" /></label
                 ><label data-protocols="hysteria2"
                   >混淆密码<input id="nodeObfsPassword" /></label
                 ><label data-protocols="hysteria2"
@@ -378,15 +528,73 @@
                   >指纹<input
                     id="nodeFingerprint"
                     placeholder="chrome" /></label
-                ><label class="check-label" data-protocols="vless vmess trojan hysteria2 anytls"
+                ><label data-protocols="http"
+                  >HTTP 版本<select id="nodeHTTPVersion">
+                    <option value="1">HTTP/1.1</option>
+                    <option value="2" disabled>HTTP/2（需 sing-box 1.15+）</option>
+                    <option value="3" disabled>HTTP/3（需 sing-box 1.15+）</option>
+                  </select></label
+                ><label data-protocols="snell"
+                  >Snell 版本<select id="nodeSnellVersion">
+                    <option value="4">v4（含 v5 兼容）</option>
+                    <option value="6">v6</option>
+                  </select></label
+                ><label data-protocols="snell"
+                  >Snell v6 模式<select id="nodeSnellMode">
+                    <option value="">默认</option>
+                    <option value="default">default（标准流量整形）</option>
+                    <option value="unshaped">unshaped（禁用整形）</option>
+                    <option value="unsafe-raw">unsafe-raw（调试明文）</option>
+                  </select></label
+                ><label data-protocols="tuic"
+                  >拥塞控制<select id="nodeCongestionControl">
+                    <option value="">默认 (cubic)</option>
+                    <option value="cubic">cubic</option>
+                    <option value="new_reno">new_reno</option>
+                    <option value="bbr">bbr</option>
+                  </select></label
+                ><label data-protocols="tuic"
+                  >UDP 中继模式<select id="nodeUDPRelayMode">
+                    <option value="">默认 (native)</option>
+                    <option value="native">native</option>
+                    <option value="quic">quic</option>
+                  </select></label
+                ><label class="span-2" data-protocols="ssh"
+                  >SSH 私钥<textarea
+                    id="nodePrivateKey"
+                    rows="3"
+                    placeholder="-----BEGIN OPENSSH PRIVATE KEY-----"
+                  ></textarea></label
+                ><label data-protocols="ssh"
+                  >私钥口令<input id="nodePrivateKeyPassphrase" /></label
+                ><label class="span-2" data-protocols="ssh"
+                  >SSH Host Key（每行一条，可选）<textarea
+                    id="nodeHostKey"
+                    rows="2"
+                    placeholder="ssh-ed25519 AAAA..."
+                  ></textarea></label
+                ><label class="check-label" data-protocols="vless vmess trojan hysteria2 anytls http tuic"
                   ><input id="nodeTLS" type="checkbox" checked />启用 TLS</label
-                ><label class="check-label" data-protocols="vless vmess trojan hysteria2 anytls naive"
+                ><label class="check-label" data-protocols="vless vmess trojan hysteria2 anytls naive http tuic"
                   ><input
                     id="nodeInsecure"
                     type="checkbox"
                   />跳过证书验证</label
+                ><label class="check-label" data-protocols="socks"
+                  ><input
+                    id="nodeDisableUDP"
+                    type="checkbox"
+                  />禁用 UDP（家宽 SOCKS5 常不支持 UDP）</label
+                ><label class="check-label" data-protocols="tuic"
+                  ><input
+                    id="nodeZeroRTTHandshake"
+                    type="checkbox"
+                  />启用 0-RTT 握手</label
+                ><p class="hint span-2" data-protocols="http">
+                  启用 TLS 即为 HTTPS CONNECT 代理，可直接对接落地 Caddy / NaiveProxy 服务端（路径 A，无需外部 naive 进程）。
+                </p
                 ><p class="hint span-2" data-protocols="naive">
-                  NaiveProxy 不支持跳过证书验证；SNI 与服务器地址不同时，将以 SNI 握手并连接到服务器地址（中转节点）。
+                  NaiveProxy 不支持跳过证书验证；SNI 与服务器地址不同时，将以 SNI 握手并连接到服务器地址。若设置「前置代理（链式）」，将通过本地 direct 桥接透明转发至前置出站（路径 B，支持 https 与 quic）。
                 </p
                 ><label class="check-label"
                   ><input
@@ -407,13 +615,13 @@
               </div>
             </form>
           </article>
-          <article id="linkImporter" class="panel editor" hidden>
+          <article id="linkImporter" class="panel editor drawer" hidden>
             <div class="panel-head">
               <div>
                 <h2>导入分享链接</h2>
                 <p class="muted">
                   每行一个，支持
-                  vless、vmess、trojan、ss、hysteria2、anytls、naive
+                  vless、vmess、trojan、ss、hysteria2、anytls、naive、socks5、http(s)、tuic
                 </p>
               </div>
               <button class="icon-btn" data-action="close-import" title="关闭">
@@ -473,7 +681,7 @@
               还没有添加订阅
             </div>
           </article>
-          <article id="subscriptionEditor" class="panel editor" hidden>
+          <article id="subscriptionEditor" class="panel editor drawer" hidden>
             <div class="panel-head">
               <div>
                 <h2 id="subscriptionEditorTitle">添加订阅</h2>
@@ -541,77 +749,107 @@
             </button>
           </div>
           <article class="panel">
-            <div class="form-grid compact">
-              <label
-                >代理模式<select id="routeMode">
-                  <option value="bypass_cn">绕过国内</option>
-                  <option value="gfw">GFW 模式</option>
-                  <option value="global">全局代理</option>
-                </select></label
-              ><label
-                >DNS 模式<select id="dnsMode">
-                  <option value="disabled">关闭内置 DNS</option>
-                  <option value="remote">分流 DNS（推荐）</option>
-                  <option value="fakeip">FakeIP</option>
-                </select></label
-              >
+            <div class="subtabs" role="tablist" aria-label="分流与 DNS 分类">
+              <button type="button" class="subtab-btn active" role="tab" aria-selected="true" data-routing-tab="basic">基础分流与 DNS</button>
+              <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-routing-tab="strategy">策略组</button>
+              <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-routing-tab="acl">访问控制 ACL</button>
+              <button type="button" class="subtab-btn" role="tab" aria-selected="false" data-routing-tab="rules">规则集与透明网关</button>
             </div>
-            <div class="form-grid compact outbound-grid">
-              <label>TCP 默认出站<select id="tcpOutbound"></select></label
-              ><label
-                >UDP 默认出站<select id="udpOutbound">
-                  <option value="same">跟随 TCP</option>
-                </select></label
-              >
+            <div id="routingPaneBasic" class="routing-pane">
+              <div class="routing-section">
+                <div class="routing-section-head">
+                  <h3>代理与默认出站</h3>
+                  <span class="muted">设置分流工作模式、DNS 模式与 TCP/UDP 默认出站</span>
+                </div>
+                <div class="form-grid routing-grid">
+                  <label
+                    >代理模式<select id="routeMode">
+                      <option value="bypass_cn">绕过国内</option>
+                      <option value="gfw">GFW 模式</option>
+                      <option value="global">全局代理</option>
+                    </select></label
+                  ><label
+                    >DNS 模式<select id="dnsMode">
+                      <option value="disabled">关闭内置 DNS</option>
+                      <option value="remote">分流 DNS（推荐）</option>
+                      <option value="fakeip">FakeIP</option>
+                    </select></label
+                  ><label>TCP 默认出站<select id="tcpOutbound"></select></label
+                  ><label
+                    >UDP 默认出站<select id="udpOutbound">
+                      <option value="same">跟随 TCP</option>
+                    </select></label
+                  >
+                </div>
+              </div>
+
+              <div id="dnsSection" class="routing-section">
+                <div class="routing-section-head">
+                  <h3>内置 DNS 设置</h3>
+                  <span id="dnsDisabledHint" class="pill" hidden>仅内部解析生效，不监听本地 DNS 端口</span>
+                </div>
+                <div id="dnsSettings" class="form-grid routing-grid dns-grid">
+                  <label
+                    >DNS 监听地址<input
+                      id="dnsListen"
+                      placeholder="Armbian LAN IP" /></label
+                  ><label
+                    >DNS 监听端口<input
+                      id="dnsPort"
+                      type="number"
+                      min="1"
+                      max="65535"
+                      value="53"
+                  /></label>
+                  <label
+                    >远程 DNS<input
+                      id="dnsRemote"
+                      value="https://1.1.1.1/dns-query" /></label
+                  ><label
+                    >远程 DNS SNI<input
+                      id="dnsSNI"
+                      value="cloudflare-dns.com" /></label
+                  ><label
+                    >国内 DNS<input id="dnsDirect" value="udp://223.5.5.5" /></label
+                  ><label
+                    >域名策略<select id="dnsStrategy">
+                      <option value="prefer_ipv4">优先 IPv4</option>
+                      <option value="prefer_ipv6">优先 IPv6</option>
+                      <option value="ipv4_only">仅 IPv4</option>
+                      <option value="ipv6_only">仅 IPv6</option>
+                    </select></label
+                  >
+                  <div class="routing-check-row span-full">
+                    <label class="check-label compact-check"
+                      ><input id="dnsHijack" type="checkbox" checked />劫持客户端 DNS
+                      请求</label
+                    >
+                    <span class="muted">自动放行发往 8.8.8.8 / 1.1.1.1 / 223.5.5.5 等知名公共 DNS 的查询</span>
+                  </div>
+                </div>
+              </div>
+
+              <div class="routing-section">
+                <div class="routing-section-head">
+                  <h3>额外强制代理域名</h3>
+                  <span class="muted">优先于国内直连与 DNS 规则匹配</span>
+                </div>
+                <div class="form-grid routing-grid">
+                  <label class="span-full"
+                    >强制代理域名列表<textarea
+                      id="forceProxyDomains"
+                      rows="4"
+                      placeholder="example.com&#10;sub.example.org"
+                    ></textarea></label
+                  >
+                </div>
+                <p class="hint">
+                  每行一个域名，匹配自身及其子域名；内置的 Google Play / Google APIs
+                  下载域名始终强制代理，无需填写。
+                </p>
+              </div>
             </div>
-            <div id="dnsSettings" class="form-grid dns-grid">
-              <label
-                >DNS 监听地址<input
-                  id="dnsListen"
-                  placeholder="Armbian LAN IP" /></label
-              ><label
-                >DNS 监听端口<input
-                  id="dnsPort"
-                  type="number"
-                  min="1"
-                  max="65535"
-                  value="53"
-              /></label>
-              <label
-                >远程 DNS<input
-                  id="dnsRemote"
-                  value="https://1.1.1.1/dns-query" /></label
-              ><label
-                >远程 DNS SNI<input
-                  id="dnsSNI"
-                  value="cloudflare-dns.com" /></label
-              ><label
-                >国内 DNS<input id="dnsDirect" value="udp://223.5.5.5" /></label
-              ><label
-                >域名策略<select id="dnsStrategy">
-                  <option value="prefer_ipv4">优先 IPv4</option>
-                  <option value="prefer_ipv6">优先 IPv6</option>
-                  <option value="ipv4_only">仅 IPv4</option>
-                  <option value="ipv6_only">仅 IPv6</option>
-                </select></label
-              ><label class="check-label"
-                ><input id="dnsHijack" type="checkbox" checked />劫持客户端 DNS
-                请求</label
-              >
-            </div>
-            <div class="form-grid">
-              <label class="span-2"
-                >额外强制代理域名<textarea
-                  id="forceProxyDomains"
-                  rows="4"
-                  placeholder="example.com&#10;sub.example.org"
-                ></textarea></label
-              >
-            </div>
-            <p class="hint">
-              每行一个域名，匹配自身及其子域名；内置的 Google Play / Google APIs
-              下载域名始终强制代理，无需填写。
-            </p>
+            <div id="routingPaneStrategy" class="routing-pane" hidden>
             <div class="section-head">
               <div>
                 <h2>策略组</h2>
@@ -624,7 +862,7 @@
               </button>
             </div>
             <div id="strategyManager"></div>
-            <div id="strategyEditor" class="strategy-editor" hidden>
+            <div id="strategyEditor" class="strategy-editor drawer" hidden>
               <div class="panel-head">
                 <h2 id="strategyEditorTitle">新建策略组</h2>
                 <button
@@ -680,6 +918,8 @@
                 </div>
               </form>
             </div>
+            </div>
+            <div id="routingPaneAcl" class="routing-pane" hidden>
             <div class="section-head">
               <div>
                 <h2>访问控制 ACL</h2>
@@ -692,7 +932,7 @@
               </button>
             </div>
             <div id="aclManager"></div>
-            <div id="aclEditor" class="strategy-editor" hidden>
+            <div id="aclEditor" class="strategy-editor drawer" hidden>
               <div class="panel-head">
                 <h2 id="aclEditorTitle">添加 ACL</h2>
                 <button class="icon-btn" data-action="close-acl" title="关闭">
@@ -745,6 +985,8 @@
                 </div>
               </form>
             </div>
+            </div>
+            <div id="routingPaneRules" class="routing-pane" hidden>
             <p class="hint">
               当前 sing-box 使用 GeoIP/Geosite
               规则集；透明网关模式下请将局域网客户端 DNS 指向本机。
@@ -768,6 +1010,7 @@
               </button>
             </div>
             <pre id="gatewayOut" class="output"></pre>
+            </div>
           </article>
         </section>
 
@@ -821,6 +1064,29 @@
               <span id="serviceOutput">-</span>
             </article>
           </div>
+          <article class="panel">
+            <div class="panel-head">
+              <div>
+                <h2>
+                  NaiveProxy 出站引擎
+                  <span id="naiveEngineBadge" class="pill">-</span>
+                </h2>
+                <p class="muted">
+                  默认优先使用 sing-box 内置原生 naive 出站（性能更高且免除本地桥接进程）；若需进程隔离或兼容调试，可切换至外部 naive 客户端
+                </p>
+              </div>
+              <button class="btn primary" type="button" data-action="save-naive-engine">
+                保存并应用
+              </button>
+            </div>
+            <label class="check-label">
+              <input id="preferExternalNaive" type="checkbox" />
+              优先使用外部 naive 客户端作为 NaiveProxy 首选选项
+            </label>
+            <p class="hint">
+              说明：取消勾选时，仅当系统安装的 sing-box 编译包含 with_naive_outbound 才启用原生出站；否则自动回退外部 naive 客户端。
+            </p>
+          </article>
         </section>
 
         <section id="system" class="view">
@@ -947,18 +1213,37 @@
             </div>
           </div>
           <article class="panel log-panel">
+            <div class="log-toolbar">
+              <input id="logSearch" type="search" placeholder="筛选关键字（如 ERROR、domain、naive）..." autocomplete="off" />
+              <div class="log-filter-pills" id="logLevelFilters">
+                <button type="button" class="pill-btn active" data-log-filter="all">全部</button>
+                <button type="button" class="pill-btn" data-log-filter="error">ERROR</button>
+                <button type="button" class="pill-btn" data-log-filter="warn">WARN</button>
+                <button type="button" class="pill-btn" data-log-filter="info">INFO</button>
+              </div>
+              <label class="check-label compact-check">
+                <input id="logAutoScroll" type="checkbox" checked />自动滚到底部
+              </label>
+              <button class="btn secondary small" type="button" data-action="copy-logs">复制日志</button>
+            </div>
             <pre id="logOut">点击刷新查看日志。</pre>
           </article>
         </section>
       </main>
     </div>
+    <div id="drawerBackdrop" class="drawer-backdrop" hidden></div>
+    <div id="rowActionMenu" class="row-more-menu" role="menu" hidden></div>
+    <div id="appModalBackdrop" class="modal-backdrop" hidden>
+      <div id="appModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="appModalTitle"></div>
+    </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <script src="/static/js/core.js?v=20261125-1" defer></script>
-    <script src="/static/js/render.js?v=20261125-1" defer></script>
-    <script src="/static/js/editors.js?v=20261125-1" defer></script>
-    <script src="/static/js/operations.js?v=20261125-1" defer></script>
-    <script src="/static/js/drag.js?v=20261125-1" defer></script>
-    <script src="/static/js/actions.js?v=20261125-1" defer></script>
-    <script src="/static/js/main.js?v=20261125-1" defer></script>
+    <script src="/static/js/core.js?v=20261212-5" defer></script>
+    <script src="/static/js/ui.js?v=20261212-5" defer></script>
+    <script src="/static/js/render.js?v=20261212-5" defer></script>
+    <script src="/static/js/editors.js?v=20261212-5" defer></script>
+    <script src="/static/js/operations.js?v=20261212-5" defer></script>
+    <script src="/static/js/drag.js?v=20261212-5" defer></script>
+    <script src="/static/js/actions.js?v=20261212-5" defer></script>
+    <script src="/static/js/main.js?v=20261212-5" defer></script>
   </body>
 </html>

@@ -12,7 +12,91 @@ function nodeByID(id) {
   return appState.nodes.find((node) => node.id === id);
 }
 
-function updateNodeFields() {
+function nodeCannotRelayUDPSelf(node) {
+  return (
+    node.type === "naive" ||
+    node.type === "http" ||
+    node.type === "ssh" ||
+    (node.type === "socks" && Boolean(node.disable_udp))
+  );
+}
+
+function outboundCannotRelayUDP(id, visited = new Set()) {
+  if (!id || visited.has(id)) return false;
+  visited.add(id);
+  const node = nodeByID(id);
+  if (node) {
+    if (!node.enabled) return false;
+    if (nodeCannotRelayUDPSelf(node)) return true;
+    return node.detour ? outboundCannotRelayUDP(node.detour, visited) : false;
+  }
+  const group = (appState.strategy_groups || []).find((item) => item.id === id);
+  if (group) {
+    const members = (group.node_ids || []).filter((mid) => nodeByID(mid)?.enabled);
+    if (!members.length) return false;
+    return members.every((mid) => outboundCannotRelayUDP(mid, new Set(visited)));
+  }
+  return false;
+}
+
+let nodeDetourPicker = null;
+
+function initNodeDetourPicker() {
+  if (!$("nodeDetourPicker")) return;
+  nodeDetourPicker = createSearchPicker({
+    rootEl: $("nodeDetourPicker"),
+    triggerEl: $("nodeDetourTrigger"),
+    menuEl: $("nodeDetourMenu"),
+    searchEl: $("nodeDetourSearch"),
+    listEl: $("nodeDetourList"),
+    emptyEl: $("nodeDetourEmpty"),
+    valueInputEl: $("nodeDetour"),
+    placeholder: "直连（不使用前置）",
+    emptyText: "没有可选前置节点",
+    searchPlaceholder: "搜索前置节点名称或协议...",
+  });
+}
+
+function fillNodeDetourOptions(currentId, protocol, transport, selected) {
+  const input = $("nodeDetour");
+  const current = selected !== undefined ? selected : input ? input.value : "";
+  const needsUDP =
+    protocol === "hysteria2" ||
+    protocol === "tuic" ||
+    (protocol === "naive" && String(transport || "").trim().toLowerCase() === "quic");
+  const options = [{ value: "", label: "直连（不使用前置）", sublabel: "直接连接目标节点", badge: "直连" }];
+  for (const group of appState.strategy_groups || []) {
+    if (needsUDP && outboundCannotRelayUDP(group.id)) continue;
+    options.push({
+      value: group.id,
+      label: `策略：${group.name}`,
+      sublabel: `${group.type || "selector"} 策略组`,
+      badge: "策略",
+    });
+  }
+  for (const node of (appState.nodes || []).filter((item) => item.enabled && item.id !== currentId)) {
+    if (needsUDP && outboundCannotRelayUDP(node.id)) continue;
+    options.push({
+      value: node.id,
+      label: `${node.name || "未命名"} [${node.type}]`,
+      sublabel: `${node.group || "未分组"}${node.server ? ` · ${node.server}:${node.port || "-"}` : ""}`,
+      badge: "节点",
+      searchText: `${node.name || ""} ${node.group || ""} ${node.type || ""} ${node.server || ""}`,
+    });
+  }
+  if (current && !options.some((item) => item.value === current)) {
+    const existing = nodeByID(current);
+    const label = existing ? `${existing.name || existing.id}（当前）` : current;
+    options.push({ value: current, label, badge: "当前" });
+  }
+  if (nodeDetourPicker) {
+    nodeDetourPicker.setOptions(options, current);
+  } else if (input) {
+    input.value = current;
+  }
+}
+
+function updateNodeFields(fromUserChange = false) {
   const protocol = $("nodeType").value;
   document.querySelectorAll("#nodeForm [data-protocols]").forEach((field) => {
     field.hidden = !field.dataset.protocols.split(/\s+/).includes(protocol);
@@ -22,11 +106,20 @@ function updateNodeFields() {
   const insecure = $("nodeInsecure");
   insecure.disabled = protocol === "naive";
   if (insecure.disabled) insecure.checked = false;
+  if (fromUserChange && !$("nodeId").value) {
+    $("nodeTLS").checked = !["socks", "http", "snell", "ssh"].includes(protocol);
+  }
+  fillNodeDetourOptions(
+    $("nodeId").value,
+    protocol,
+    $("nodeTransport").value,
+    fromUserChange ? $("nodeDetour").value : undefined,
+  );
 }
 
 async function openNodeEditor(node = null) {
-  $("nodeEditor").hidden = false;
-  $("linkImporter").hidden = true;
+  closeDrawer($("linkImporter"));
+  openDrawer($("nodeEditor"));
   $("nodeEditorTitle").textContent = node ? "编辑节点" : "添加节点";
   $("nodeId").value = node?.id || "";
   $("nodeName").value = node?.name || "";
@@ -58,11 +151,33 @@ async function openNodeEditor(node = null) {
   $("nodeFingerprint").value = node?.fingerprint || "";
   $("nodeTLS").checked = node ? Boolean(node.tls) : true;
   $("nodeInsecure").checked = Boolean(node?.insecure);
+  $("nodeDisableUDP").checked = Boolean(node?.disable_udp);
+  $("nodeHTTPVersion").value = String(node?.http_version || 1);
+  $("nodeSnellVersion").value = String(node?.snell_version || 4);
+  $("nodeSnellMode").value = node?.snell_mode || "";
+  $("nodeCongestionControl").value = node?.congestion_control || "";
+  $("nodeUDPRelayMode").value = node?.udp_relay_mode || "";
+  $("nodeZeroRTTHandshake").checked = Boolean(node?.zero_rtt_handshake);
+  $("nodePrivateKey").value = node?.private_key || "";
+  $("nodePrivateKeyPassphrase").value = node?.private_key_passphrase || "";
+  $("nodeHostKey").value = node?.host_key || "";
   $("nodeEnabled").checked = node ? Boolean(node.enabled) : true;
-  updateNodeFields();
-  $("nodeEditor").scrollIntoView({ behavior: "smooth", block: "start" });
+  updateNodeFields(false);
+  fillNodeDetourOptions(
+    node?.id || "",
+    $("nodeType").value,
+    $("nodeTransport").value,
+    node?.detour || "",
+  );
 
-  if (node && (node.password === "******" || node.uuid === "******" || node.obfs_password === "******")) {
+  if (
+    node &&
+    (node.password === "******" ||
+      node.uuid === "******" ||
+      node.obfs_password === "******" ||
+      node.private_key === "******" ||
+      node.private_key_passphrase === "******")
+  ) {
     try {
       const real = await request(`/api/node/get?id=${encodeURIComponent(node.id)}`);
       if (real && $("nodeId").value === node.id) {
@@ -74,13 +189,15 @@ async function openNodeEditor(node = null) {
         fill("nodePassword", real.password);
         fill("nodeUUID", real.uuid);
         fill("nodeObfsPassword", real.obfs_password);
+        fill("nodePrivateKey", real.private_key);
+        fill("nodePrivateKeyPassphrase", real.private_key_passphrase);
       }
     } catch (_) {}
   }
 }
 
 function closeNodeEditor() {
-  $("nodeEditor").hidden = true;
+  closeDrawer($("nodeEditor"));
   $("nodeForm").reset();
 }
 
@@ -116,6 +233,17 @@ function nodePayload() {
     fingerprint: $("nodeFingerprint").value.trim(),
     tls: $("nodeTLS").checked,
     insecure: $("nodeInsecure").checked && !$("nodeInsecure").disabled,
+    detour: $("nodeDetour").value,
+    disable_udp: $("nodeDisableUDP").checked,
+    http_version: Number($("nodeHTTPVersion").value) || 0,
+    snell_version: Number($("nodeSnellVersion").value) || 0,
+    snell_mode: $("nodeSnellMode").value.trim(),
+    congestion_control: $("nodeCongestionControl").value,
+    udp_relay_mode: $("nodeUDPRelayMode").value,
+    zero_rtt_handshake: $("nodeZeroRTTHandshake").checked,
+    private_key: $("nodePrivateKey").value,
+    private_key_passphrase: $("nodePrivateKeyPassphrase").value,
+    host_key: $("nodeHostKey").value,
     enabled: $("nodeEnabled").checked,
   };
 }
@@ -142,21 +270,17 @@ async function saveNodeSubmit() {
 }
 
 function openSubscriptionEditor(sub = null) {
-  $("subscriptionEditor").hidden = false;
+  openDrawer($("subscriptionEditor"));
   $("subscriptionEditorTitle").textContent = sub ? "编辑订阅" : "添加订阅";
   $("subscriptionId").value = sub?.id || "";
   $("subscriptionName").value = sub?.name || "";
   $("subscriptionURL").value = sub?.url || "";
   $("subscriptionHours").value = sub?.update_hours || 6;
   $("subscriptionEnabled").checked = sub ? Boolean(sub.enabled) : true;
-  $("subscriptionEditor").scrollIntoView({
-    behavior: "smooth",
-    block: "start",
-  });
 }
 
 function closeSubscriptionEditor() {
-  $("subscriptionEditor").hidden = true;
+  closeDrawer($("subscriptionEditor"));
   $("subscriptionForm").reset();
 }
 
@@ -204,7 +328,7 @@ function refreshStrategySelected(preferred = "") {
 }
 
 function openStrategyEditor(group = null) {
-  $("strategyEditor").hidden = false;
+  openDrawer($("strategyEditor"));
   $("strategyEditorTitle").textContent = group ? "编辑策略组" : "新建策略组";
   $("strategyId").value = group?.id || "";
   $("strategyName").value = group?.name || "";
@@ -222,11 +346,10 @@ function openStrategyEditor(group = null) {
     )
     .join("");
   refreshStrategySelected(group?.selected || "");
-  $("strategyEditor").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function closeStrategyEditor() {
-  $("strategyEditor").hidden = true;
+  closeDrawer($("strategyEditor"));
   $("strategyForm").reset();
 }
 
@@ -264,7 +387,7 @@ function aclOutboundOptions() {
 }
 
 function openACLEditor(rule = null) {
-  $("aclEditor").hidden = false;
+  openDrawer($("aclEditor"));
   $("aclEditorTitle").textContent = rule ? "编辑 ACL" : "添加 ACL";
   $("aclId").value = rule?.id || "";
   $("aclName").value = rule?.name || "";
@@ -278,11 +401,10 @@ function openACLEditor(rule = null) {
   $("aclCIDRs").value = (rule?.source_cidrs || []).join("\n");
   $("aclMACs").value = (rule?.source_macs || []).join("\n");
   $("aclEnabled").checked = rule ? Boolean(rule.enabled) : true;
-  $("aclEditor").scrollIntoView({ behavior: "smooth", block: "start" });
 }
 
 function closeACLEditor() {
-  $("aclEditor").hidden = true;
+  closeDrawer($("aclEditor"));
   $("aclForm").reset();
 }
 

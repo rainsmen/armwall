@@ -27,11 +27,22 @@ const sites = [
   ["microsoft", "Microsoft", "https://www.microsoft.com/favicon.ico", "M"],
 ];
 
-function toast(message, error = false) {
+function toast(message, errorOrType = false) {
   const box = $("toast");
+  if (!box) return;
+  const type =
+    typeof errorOrType === "string"
+      ? errorOrType
+      : errorOrType
+        ? "error"
+        : "info";
   box.textContent = message;
-  box.style.background = error ? "#a94343" : "#172335";
+  box.classList.remove("is-error", "is-success");
+  box.style.background = "";
+  if (type === "error") box.classList.add("is-error");
+  else if (type === "success") box.classList.add("is-success");
   box.classList.add("show");
+  box.onclick = () => box.classList.remove("show");
   clearTimeout(toastTimer);
   toastTimer = setTimeout(() => box.classList.remove("show"), 3200);
 }
@@ -67,11 +78,18 @@ function markUnauthorized() {
 // promptToken shares one prompt between concurrent requests that hit 401.
 function promptToken() {
   if (!tokenPrompt) {
-    tokenPrompt = Promise.resolve().then(() => {
-      const value = (window.prompt("请输入 ArmWall 管理 Token") || "").trim();
-      setToken(value);
-      return value;
-    });
+    tokenPrompt = Promise.resolve()
+      .then(() =>
+        showTokenModal({
+          title: "请输入 ArmWall 管理 Token",
+          message: "检测到需要管理员认证，请输入 ArmWall 管理 Token。",
+        }),
+      )
+      .then((value) => {
+        const clean = (value || "").trim();
+        setToken(clean);
+        return clean;
+      });
     tokenPrompt.finally(() => {
       setTimeout(() => {
         tokenPrompt = null;

@@ -12,7 +12,54 @@ const unlockedActions = new Set([
   "add-failover-backup",
   "move-failover-backup",
   "remove-failover-backup",
+  "cycle-theme",
+  "toggle-failover-config",
+  "node-more-menu",
+  "copy-logs",
+  "clear-node-selection",
 ]);
+
+async function moveNodeOrder(id, direction) {
+  if (nodeSortMode) {
+    throw new Error("按延迟显示时不能调整顺序，请先恢复保存的顺序");
+  }
+  const visibleIDs = filteredNodes().map((node) => node.id);
+  const visibleFrom = visibleIDs.indexOf(id);
+  const visibleTo = visibleFrom + Number(direction);
+  if (visibleFrom < 0 || visibleTo < 0 || visibleTo >= visibleIDs.length) {
+    return;
+  }
+  const ids = appState.nodes.map((node) => node.id);
+  const from = ids.indexOf(id);
+  const to = ids.indexOf(visibleIDs[visibleTo]);
+  if (from < 0 || to < 0 || to >= ids.length) return;
+  [ids[from], ids[to]] = [ids[to], ids[from]];
+  await saveNodeOrder(ids);
+}
+
+async function copyNodeByID(id) {
+  await request("/api/node/copy", { method: "POST", body: { id } });
+  toast("节点副本已创建", "success");
+  await loadState(false);
+}
+
+async function deleteNodeByID(id) {
+  const node = nodeByID(id);
+  const confirmed = await showConfirmModal({
+    title: "删除节点",
+    message: `确认删除节点「${node?.name || id}」？`,
+    confirmText: "删除",
+  });
+  if (!confirmed) return;
+  await request("/api/node/delete", { method: "POST", body: { id } });
+  selectedNodes.delete(id);
+  toast("节点已删除", "success");
+  await loadState(false);
+}
+
+function findNodeDelayCell(id) {
+  return document.querySelector(`tr[data-node-id="${CSS.escape(id)}"]`);
+}
 
 async function handleAction(button) {
   const { action, id, method, direction, tag, name, core } = button.dataset;
@@ -23,21 +70,30 @@ async function handleAction(button) {
   if (lock) {
     button.dataset.busy = "1";
     if ("disabled" in button) button.disabled = true;
+    button.classList.add("is-loading");
   }
   try {
-    if (action === "new-node") openNodeEditor();
+    if (action === "cycle-theme") cycleTheme();
+    else if (action === "toggle-failover-config") {
+      const wrap = $("failoverFormWrap");
+      if (wrap) {
+        const nextHidden = !wrap.hidden;
+        wrap.hidden = nextHidden;
+        button.textContent = nextHidden ? "展开配置" : "收起配置";
+        button.setAttribute("aria-expanded", String(!nextHidden));
+      }
+    } else if (action === "new-node") openNodeEditor();
     else if (action === "close-node") closeNodeEditor();
     else if (action === "import-links") {
-      $("linkImporter").hidden = false;
-      $("nodeEditor").hidden = true;
-      $("linkImporter").scrollIntoView({ behavior: "smooth" });
-    } else if (action === "close-import") $("linkImporter").hidden = true;
+      closeDrawer($("nodeEditor"));
+      openDrawer($("linkImporter"));
+    } else if (action === "close-import") closeDrawer($("linkImporter"));
     else if (action === "submit-import") {
       const links = $("shareLinks").value.trim();
       if (!links) throw new Error("请输入分享链接");
       const result = await request("/api/node/import", { method: "POST", body: { links } });
       $("shareLinks").value = "";
-      $("linkImporter").hidden = true;
+      closeDrawer($("linkImporter"));
       const ignored = Number(result?.ignored_insecure) || 0;
       toast(
         ignored > 0
@@ -46,10 +102,46 @@ async function handleAction(button) {
       );
       await loadState(false);
     } else if (action === "edit-node") openNodeEditor(nodeByID(id));
-    else if (action === "copy-node") {
-      await request("/api/node/copy", { method: "POST", body: { id } });
-      toast("节点副本已创建");
-      await loadState(false);
+    else if (action === "copy-node") await copyNodeByID(id);
+    else if (action === "node-more-menu") {
+      const node = nodeByID(id);
+      if (!node) return;
+      const sorted = Boolean(nodeSortMode);
+      const runMenuTask = (fn) => {
+        Promise.resolve(fn()).catch((err) => toast(err.message, true));
+      };
+      const items = [
+        {
+          label: "Ping 测速",
+          onClick: () => runMenuTask(() => testNode(id, "ping")),
+        },
+        {
+          label: "TCP 测速",
+          onClick: () => runMenuTask(() => testNode(id, "tcp")),
+        },
+        {
+          label: "复制节点",
+          onClick: () => runMenuTask(() => copyNodeByID(id)),
+        },
+      ];
+      if (!sorted) {
+        items.push(
+          {
+            label: "上移一位",
+            onClick: () => runMenuTask(() => moveNodeOrder(id, -1)),
+          },
+          {
+            label: "下移一位",
+            onClick: () => runMenuTask(() => moveNodeOrder(id, 1)),
+          },
+        );
+      }
+      items.push({
+        label: "删除节点",
+        danger: true,
+        onClick: () => runMenuTask(() => deleteNodeByID(id)),
+      });
+      openRowMenu(button, items);
     } else if (action === "toggle-node") {
       const node = nodeByID(id);
       await request("/api/node/toggle", {
@@ -58,28 +150,17 @@ async function handleAction(button) {
       });
       toast(node.enabled ? "节点已停用" : "节点已启用");
       await loadState(false);
-    } else if (action === "delete-node") {
-      if (!confirm("确认删除此节点？")) return;
-      await request("/api/node/delete", { method: "POST", body: { id } });
-      toast("节点已删除");
-      await loadState(false);
-    } else if (action === "test-node") await testNode(id, method, button);
+    } else if (action === "delete-node") await deleteNodeByID(id);
+    else if (action === "test-node") await testNode(id, method, button);
     else if (action === "batch-test") await batchTestNodes(method || "tcp", button);
     else if (action === "sort-nodes-delay") sortNodesByDelay();
-    else if (action === "move-node") {
-      if (nodeSortMode)
-        throw new Error("按延迟显示时不能调整顺序，请先恢复保存的顺序");
-      const visibleIDs = filteredNodes().map((node) => node.id);
-      const visibleFrom = visibleIDs.indexOf(id);
-      const visibleTo = visibleFrom + Number(direction);
-      if (visibleFrom < 0 || visibleTo < 0 || visibleTo >= visibleIDs.length)
-        return;
-      const ids = appState.nodes.map((node) => node.id);
-      const from = ids.indexOf(id);
-      const to = ids.indexOf(visibleIDs[visibleTo]);
-      if (from < 0 || to < 0 || to >= ids.length) return;
-      [ids[from], ids[to]] = [ids[to], ids[from]];
-      await saveNodeOrder(ids);
+    else if (action === "move-node") await moveNodeOrder(id, direction);
+    else if (action === "clear-node-selection") {
+      selectedNodes.clear();
+      document.querySelectorAll(".node-check").forEach((box) => {
+        box.checked = false;
+      });
+      syncSelectAll();
     } else if (action === "batch-enable" || action === "batch-disable") {
       const ids = selectedNodeIDs();
       if (!ids.length) throw new Error("请先选择节点");
@@ -92,7 +173,14 @@ async function handleAction(button) {
     } else if (action === "batch-delete") {
       const ids = selectedNodeIDs();
       if (!ids.length) throw new Error("请先选择节点");
-      if (!confirm(`确认删除选中的 ${ids.length} 个节点？`)) return;
+      if (
+        !(await showConfirmModal({
+          title: "批量删除节点",
+          message: `确认删除选中的 ${ids.length} 个节点？`,
+          confirmText: "删除",
+        }))
+      )
+        return;
       await request("/api/node/batch-delete", {
         method: "POST",
         body: { ids },
@@ -131,7 +219,14 @@ async function handleAction(button) {
       toast("全部订阅已更新");
       await loadState(false);
     } else if (action === "delete-subscription") {
-      if (!confirm("删除订阅会同时删除其节点，确认继续？")) return;
+      if (
+        !(await showConfirmModal({
+          title: "删除订阅",
+          message: "删除订阅会同时删除其节点，确认继续？",
+          confirmText: "删除",
+        }))
+      )
+        return;
       await request("/api/subscription/delete", {
         method: "POST",
         body: { id },
@@ -145,7 +240,14 @@ async function handleAction(button) {
         (appState.strategy_groups || []).find((group) => group.id === id),
       );
     else if (action === "delete-strategy") {
-      if (!confirm("确认删除此策略组？")) return;
+      if (
+        !(await showConfirmModal({
+          title: "删除策略组",
+          message: "确认删除此策略组？",
+          confirmText: "删除",
+        }))
+      )
+        return;
       await request("/api/strategy/delete", { method: "POST", body: { id } });
       toast("策略组已删除");
       await loadState(false);
@@ -183,7 +285,14 @@ async function handleAction(button) {
       toast(rule.enabled ? "ACL 已停用" : "ACL 已启用");
       await loadState(false);
     } else if (action === "delete-acl") {
-      if (!confirm("确认删除此 ACL 规则？")) return;
+      if (
+        !(await showConfirmModal({
+          title: "删除 ACL 规则",
+          message: "确认删除此 ACL 规则？",
+          confirmText: "删除",
+        }))
+      )
+        return;
       await request("/api/acl/delete", { method: "POST", body: { id } });
       toast("ACL 已删除");
       await loadState(false);
@@ -192,6 +301,7 @@ async function handleAction(button) {
         method: "POST",
         body: { id: $("activeNode").value },
       });
+      activeNodeDraftID = "";
       toast("运行节点已切换");
       await loadState(false);
     } else if (action === "add-failover-backup") {
@@ -226,6 +336,13 @@ async function handleAction(button) {
       });
       renderFailoverStatus();
       toast("已切回原主节点");
+    } else if (action === "save-naive-engine") {
+      await request("/api/settings", {
+        method: "POST",
+        body: { preferExternalNaive: Boolean($("preferExternalNaive")?.checked) },
+      });
+      toast("NaiveProxy 出站引擎设置已应用");
+      await loadState(false);
     } else if (action === "save-port") {
       await request("/api/settings", {
         method: "POST",
@@ -235,13 +352,17 @@ async function handleAction(button) {
       await loadState(false);
     } else if (action === "test-site")
       await testSite(button.dataset.site, button.closest(".site-card"));
+    else if (action === "test-all-sites") await testAllSites();
     else if (action === "restart-service" || action === "start-service")
       await service("start");
     else if (action === "stop-service") {
       if (
-        !confirm(
-          "确认停止代理服务？\n使用本机代理的设备（含经路由器转发的整个局域网）将无法访问境外网站，直到再次点击「启动」。",
-        )
+        !(await showConfirmModal({
+          title: "停止代理服务",
+          message:
+            "确认停止代理服务？使用本机代理的设备（含经路由器转发的整个局域网）将无法访问境外网站，直到再次点击「启动」。",
+          confirmText: "确认停止",
+        }))
       )
         return;
       await service("stop");
@@ -266,9 +387,12 @@ async function handleAction(button) {
       const lan = $("lanIf").value.trim();
       const wan = $("wanIf").value.trim();
       if (
-        !confirm(
-          `确认启用透明网关？\nLAN：${lan || "自动检测"}，WAN：${wan || "自动检测"}\n本机会接管来自 LAN 接口的流量，接口填错可能导致局域网断网。`,
-        )
+        !(await showConfirmModal({
+          title: "启用透明网关",
+          message: `确认启用透明网关？LAN：${lan || "自动检测"}，WAN：${wan || "自动检测"}。本机会接管来自 LAN 接口的流量，接口填错可能导致局域网断网。`,
+          confirmText: "确认启用",
+          danger: false,
+        }))
       )
         return;
       $("gatewayOut").textContent = await request(
@@ -287,9 +411,11 @@ async function handleAction(button) {
       );
     } else if (action === "gateway-disable") {
       if (
-        !confirm(
-          "确认关闭透明网关？\n把本机设为网关或 DNS 的设备将失去代理，直到重新启用。",
-        )
+        !(await showConfirmModal({
+          title: "关闭透明网关",
+          message: "确认关闭透明网关？把本机设为网关或 DNS 的设备将失去代理，直到重新启用。",
+          confirmText: "确认关闭",
+        }))
       )
         return;
       $("gatewayOut").textContent = await request(
@@ -337,6 +463,7 @@ async function handleAction(button) {
         )
       ).trim();
       toast(`${selectedCore} 已更新`);
+      if (selectedCore === "sing-box") await loadState(false);
     } else if (action === "core-upload") {
       $("coreUploadFile").click();
     } else if (action === "export-config") {
@@ -356,7 +483,15 @@ async function handleAction(button) {
       );
       downloadText(data, name);
     } else if (action === "restore-backup") {
-      if (!confirm(`确认恢复备份 ${name}？当前配置会先自动备份。`)) return;
+      if (
+        !(await showConfirmModal({
+          title: "恢复备份",
+          message: `确认恢复备份 ${name}？当前配置会先自动备份。`,
+          confirmText: "恢复",
+          danger: false,
+        }))
+      )
+        return;
       await request("/api/backups/restore", {
         method: "POST",
         body: { name },
@@ -365,7 +500,14 @@ async function handleAction(button) {
       await loadState(false);
       await loadBackups();
     } else if (action === "delete-backup") {
-      if (!confirm(`确认删除备份 ${name}？`)) return;
+      if (
+        !(await showConfirmModal({
+          title: "删除备份",
+          message: `确认删除备份 ${name}？`,
+          confirmText: "删除",
+        }))
+      )
+        return;
       await request("/api/backups/delete", {
         method: "POST",
         body: { name },
@@ -373,6 +515,7 @@ async function handleAction(button) {
       toast("备份已删除");
       await loadBackups();
     } else if (action === "refresh-logs") await refreshLogs();
+    else if (action === "copy-logs") await copyLogs();
     else if (action === "run-diagnostics") await runDiagnostics(button);
     else if (action === "save-log-level") {
       await request("/api/log/level", {
@@ -381,9 +524,17 @@ async function handleAction(button) {
       });
       toast("日志级别已应用");
     } else if (action === "clear-logs") {
-      if (!confirm("确认永久清空运行日志？")) return;
+      if (
+        !(await showConfirmModal({
+          title: "清空日志",
+          message: "确认永久清空运行日志？",
+          confirmText: "清空",
+        }))
+      )
+        return;
       await request("/api/log/clear", { method: "POST" });
-      $("logOut").textContent = "";
+      rawLogText = "";
+      renderFilteredLogs();
       toast("日志已清空");
     } else if (action === "export-logs") {
       const data = await request("/api/logs?download=1", {}, true);
@@ -399,6 +550,7 @@ async function handleAction(button) {
     if (lock) {
       delete button.dataset.busy;
       if ("disabled" in button) button.disabled = false;
+      button.classList.remove("is-loading");
       if (button.textContent !== oldLabel) button.textContent = oldLabel;
     }
   }

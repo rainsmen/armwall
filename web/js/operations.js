@@ -1,9 +1,11 @@
 // ArmWall web UI: node and site tests, service control, logs, rules, backups and core upload.
 
-async function testNode(id, method, button) {
-  const old = button.textContent;
-  button.disabled = true;
-  button.textContent = "测试中";
+async function testNode(id, method, button = null) {
+  const old = button ? button.textContent : "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "测试中";
+  }
   try {
     const data = await request(
       `/api/node/test?id=${encodeURIComponent(id)}&method=${encodeURIComponent(method)}`,
@@ -19,8 +21,10 @@ async function testNode(id, method, button) {
     renderNodes();
     toast(error.message, true);
   } finally {
-    button.disabled = false;
-    button.textContent = old;
+    if (button) {
+      button.disabled = false;
+      button.textContent = old;
+    }
   }
 }
 
@@ -94,11 +98,22 @@ function sortedForDisplay(nodes) {
   });
 }
 
+let rawLogText = "";
+let logLevelFilter = "all";
+let logSearchQuery = "";
+
+function latencyClass(ms) {
+  if (ms === null || ms === undefined || Number.isNaN(ms)) return "";
+  if (ms < 250) return "good";
+  if (ms < 600) return "warn";
+  return "bad";
+}
+
 async function testSite(site, card) {
   const result = card.querySelector(".test-result");
   card.setAttribute("aria-busy", "true");
   card.disabled = true;
-  result.classList.remove("error");
+  result.classList.remove("error", "good", "warn", "bad");
   result.textContent = "测试中...";
   try {
     const data = await request(
@@ -106,6 +121,8 @@ async function testSite(site, card) {
     );
     const ms = delayValue(data);
     if (ms === null) throw new Error("未返回延迟");
+    const cls = latencyClass(ms);
+    if (cls) result.classList.add(cls);
     result.textContent = `${ms}ms`;
   } catch (error) {
     result.classList.add("error");
@@ -116,24 +133,149 @@ async function testSite(site, card) {
   }
 }
 
+async function testAllSites() {
+  const cards = Array.from(document.querySelectorAll("#siteGrid .site-card"));
+  if (!cards.length) return;
+  await Promise.all(
+    cards.map((card) => {
+      const site = card.dataset.site || card.querySelector(".site-name")?.textContent || "";
+      return site ? testSite(site, card) : Promise.resolve();
+    }),
+  );
+  toast("站点延迟测试完成", "success");
+}
+
+function renderServiceMetric(rawStatus) {
+  const metric = $("serviceMetric");
+  if (!metric) return;
+  const text = (rawStatus || "").trim();
+  const lower = text.toLowerCase();
+  let stateClass = "is-stopped";
+  let label = text || "未知";
+  if (lower === "active" || lower === "running") {
+    stateClass = "is-running";
+    label = `运行中 (${text})`;
+  } else if (lower === "inactive" || lower === "dead" || lower === "stopped") {
+    stateClass = "is-stopped";
+    label = `已停止 (${text})`;
+  } else if (lower === "failed" || lower === "error" || text === "异常") {
+    stateClass = "is-error";
+    label = `异常 (${text})`;
+  } else if (text === "未授权") {
+    stateClass = "is-stopped";
+  }
+  metric.innerHTML = `<span class="status-dot ${stateClass}" aria-hidden="true"></span><span>${escapeHTML(label)}</span>`;
+}
+
 async function refreshServiceStatus(notify = true, background = false) {
   try {
     const status = (
       await request("/api/service/status", { background }, true)
     ).trim();
-    $("serviceMetric").textContent = status || "未知";
+    renderServiceMetric(status);
     $("serviceOutput").textContent = status || "未知";
     if (notify) toast(`代理服务：${status}`);
   } catch (error) {
-    $("serviceMetric").textContent =
-      error instanceof AuthError ? "未授权" : "异常";
+    renderServiceMetric(error instanceof AuthError ? "未授权" : "异常");
     if (notify) toast(error.message, true);
     if (background) throw error;
   }
 }
 
+function classifyLogLine(line) {
+  const upper = line.toUpperCase();
+  if (upper.includes("FATAL") || upper.includes("PANIC") || /\bERROR\b/.test(upper)) {
+    return "error";
+  }
+  if (/\bWARN(ING)?\b/.test(upper)) return "warn";
+  if (/\bINFO\b/.test(upper)) return "info";
+  return "other";
+}
+
+function renderFilteredLogs() {
+  const out = $("logOut");
+  if (!out) return;
+  const text = rawLogText || "";
+  if (!text.trim()) {
+    out.textContent = "暂无日志输出。";
+    return;
+  }
+  const keyword = logSearchQuery.trim().toLowerCase();
+  const lines = text.split(/\r?\n/);
+  const filtered = lines.filter((line) => {
+    if (logLevelFilter !== "all") {
+      const level = classifyLogLine(line);
+      if (level !== logLevelFilter) return false;
+    }
+    if (keyword && !line.toLowerCase().includes(keyword)) return false;
+    return true;
+  });
+  if (!filtered.length) {
+    out.innerHTML = `<span class="log-line">没有匹配当前筛选条件的日志行。</span>`;
+    return;
+  }
+  out.innerHTML = filtered
+    .map((line) => {
+      const level = classifyLogLine(line);
+      const cls = level === "other" ? "log-line" : `log-line is-${level}`;
+      return `<span class="${cls}">${escapeHTML(line || " ")}</span>`;
+    })
+    .join("\n");
+  if ($("logAutoScroll")?.checked) {
+    out.scrollTop = out.scrollHeight;
+  }
+}
+
 async function refreshLogs(background = false) {
-  $("logOut").textContent = await request("/api/logs", { background }, true);
+  rawLogText = await request("/api/logs", { background }, true);
+  renderFilteredLogs();
+}
+
+async function copyLogs() {
+  const text = ($("logOut")?.innerText || rawLogText || "").trim();
+  if (!text) {
+    toast("没有可复制的日志内容", true);
+    return;
+  }
+  try {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      await navigator.clipboard.writeText(text);
+    } else {
+      const ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.position = "fixed";
+      ta.style.opacity = "0";
+      document.body.appendChild(ta);
+      ta.select();
+      document.execCommand("copy");
+      ta.remove();
+    }
+    toast("日志已复制到剪贴板", "success");
+  } catch (err) {
+    toast(`复制失败：${err.message}`, true);
+  }
+}
+
+function initLogControls() {
+  const search = $("logSearch");
+  if (search) {
+    search.addEventListener("input", () => {
+      logSearchQuery = search.value || "";
+      renderFilteredLogs();
+    });
+  }
+  const filters = $("logLevelFilters");
+  if (filters) {
+    filters.addEventListener("click", (event) => {
+      const btn = event.target.closest("[data-log-filter]");
+      if (!btn) return;
+      logLevelFilter = btn.dataset.logFilter || "all";
+      filters.querySelectorAll("[data-log-filter]").forEach((el) => {
+        el.classList.toggle("active", el === btn);
+      });
+      renderFilteredLogs();
+    });
+  }
 }
 
 function activeViewID() {

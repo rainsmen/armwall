@@ -30,6 +30,7 @@ function renderState() {
   $("proxyEndpoint").textContent =
     `mixed SOCKS5 / HTTP · ${appState.proxy_port || 11080}`;
   $("logLevel").value = appState.log_level || "info";
+  renderNaiveEngineSetting();
   renderNodeSelector();
   renderFailover();
   renderNodeFilters();
@@ -38,16 +39,105 @@ function renderState() {
   renderRouting();
 }
 
+function renderNaiveEngineSetting() {
+  const checkbox = $("preferExternalNaive");
+  if (checkbox) checkbox.checked = Boolean(appState.prefer_external_naive);
+  const badge = $("naiveEngineBadge");
+  if (!badge) return;
+  badge.classList.remove("green", "yellow");
+  if (appState.prefer_external_naive) {
+    badge.textContent = "外部 naive 客户端（已优先）";
+    badge.classList.add("yellow");
+  } else if (appState.sing_box_native_naive) {
+    badge.textContent = "sing-box 原生 naive";
+    badge.classList.add("green");
+  } else {
+    badge.textContent = "外部 naive 客户端（当前内核不支持原生）";
+    badge.classList.add("yellow");
+  }
+}
+
+let activeNodeDraftID = "";
+let activeNodePicker = null;
+let failoverBackupPicker = null;
+
+function enabledNodesList() {
+  return (appState.nodes || []).filter((node) => node.enabled);
+}
+
+function formatActiveNodeLabel(node) {
+  if (!node) return "无可用节点";
+  return `${node.name || "未命名"} [${node.type}]${node.detour ? " · 链式" : ""}`;
+}
+
+function updateSelectNodePendingState() {
+  const btn = $("selectNodeBtn");
+  const input = $("activeNode");
+  if (!btn || !input) return;
+  const hasEnabled = enabledNodesList().length > 0;
+  const pending = hasEnabled && Boolean(input.value) && input.value !== (appState.selected_node || "");
+  btn.classList.toggle("is-pending", pending);
+}
+
 function renderNodeSelector() {
-  const select = $("activeNode");
-  const enabled = appState.nodes.filter((node) => node.enabled);
-  select.innerHTML = enabled
-    .map(
-      (node) =>
-        `<option value="${escapeHTML(node.id)}" ${node.id === appState.selected_node ? "selected" : ""}>${escapeHTML(node.name || "未命名")} [${escapeHTML(node.type)}]</option>`,
-    )
-    .join("");
-  select.disabled = enabled.length === 0;
+  const input = $("activeNode");
+  const enabled = enabledNodesList();
+  const hasDraft = activeNodeDraftID && enabled.some((node) => node.id === activeNodeDraftID);
+  const hasSelected = appState.selected_node && enabled.some((node) => node.id === appState.selected_node);
+  const currentID = hasDraft
+    ? activeNodeDraftID
+    : hasSelected
+      ? appState.selected_node
+      : enabled[0]?.id || "";
+  activeNodeDraftID = currentID;
+  if (input) input.value = currentID;
+
+  const options = enabled.map((node) => {
+    const isRunning = node.id === appState.selected_node;
+    const badgeParts = [];
+    if (isRunning) badgeParts.push("当前");
+    if (node.detour) badgeParts.push("链式");
+    return {
+      value: node.id,
+      label: formatActiveNodeLabel(node),
+      sublabel: `${node.group || "未分组"}${node.server ? ` · ${node.server}:${node.port || "-"}` : ""}`,
+      badge: badgeParts.join(" · "),
+      active: isRunning,
+      searchText: `${node.name || ""} ${node.group || ""} ${node.type || ""} ${node.server || ""}`,
+    };
+  });
+
+  if (activeNodePicker) {
+    activeNodePicker.setOptions(options, currentID);
+    activeNodePicker.setDisabled(enabled.length === 0);
+  } else {
+    const trigger = $("activeNodeTrigger");
+    const label = $("activeNodeLabel");
+    const currentNode = enabled.find((node) => node.id === currentID) || null;
+    if (label) label.textContent = formatActiveNodeLabel(currentNode);
+    if (trigger) trigger.disabled = enabled.length === 0;
+  }
+  updateSelectNodePendingState();
+}
+
+function initActiveNodePicker() {
+  if (!$("activeNodePicker")) return;
+  activeNodePicker = createSearchPicker({
+    rootEl: $("activeNodePicker"),
+    triggerEl: $("activeNodeTrigger"),
+    menuEl: $("activeNodeMenu"),
+    searchEl: $("activeNodeSearch"),
+    listEl: $("activeNodeList"),
+    emptyEl: $("activeNodeEmpty"),
+    valueInputEl: $("activeNode"),
+    placeholder: "无可用节点",
+    emptyText: "没有匹配的启用节点",
+    searchPlaceholder: "搜索节点名称、分组或协议...",
+    onSelect(val) {
+      activeNodeDraftID = val;
+      updateSelectNodePendingState();
+    },
+  });
 }
 
 function renderNodeFilters() {
@@ -86,6 +176,10 @@ function filteredNodes() {
 function renderNodes() {
   const nodes = sortedForDisplay(filteredNodes());
   const subs = subscriptionMap();
+  const outboundNames = new Map([
+    ...(appState.nodes || []).map((item) => [item.id, item.name || item.id]),
+    ...(appState.strategy_groups || []).map((item) => [item.id, `策略:${item.name}`]),
+  ]);
   const sorted = Boolean(nodeSortMode);
   const moveTitle = sorted ? ' title="按延迟显示时不能调整顺序，请先恢复保存的顺序"' : "";
   $("nodesTable").innerHTML = nodes
@@ -115,21 +209,31 @@ function renderNodes() {
           : failoverActiveBackup
             ? '<span class="pill yellow">当前(备用)</span>'
             : "";
+      const detourBadge = node.detour
+        ? `<span class="pill">链式 → ${escapeHTML(outboundNames.get(node.detour) || node.detour)}</span>`
+        : "";
+      const pingTitle = node.detour
+        ? "链式节点直连测速不经前置代理，请使用 URLTest"
+        : "测试 Ping 平均延迟；注意境外节点可能由上游路由器代答，建议优先用 TCP 或 URLTest";
+      const tcpTitle = node.detour ? "链式节点直连测速不经前置代理，请使用 URLTest" : "";
       const checked = selectedNodes.has(node.id) ? " checked" : "";
       const handle = sorted
         ? `<span class="drag-handle disabled"${moveTitle}>⋮⋮</span>`
         : '<span class="drag-handle" title="按住拖动调整顺序" aria-hidden="true">⋮⋮</span>';
-      const moveDisabled = sorted ? " disabled" : "";
+      const subParts = [source?.name ? `订阅: ${source.name}` : "手动节点"];
+      if (node.transport) subParts.push(node.transport);
+      if (node.tls) subParts.push("TLS");
+      const metaSub = subParts.join(" · ");
       return `<tr data-node-id="${escapeHTML(node.id)}">
-      <td class="drag-col">${handle}</td>
-      <td><input class="node-check" type="checkbox" value="${escapeHTML(node.id)}"${checked} aria-label="选择 ${escapeHTML(node.name || "节点")}"></td>
-      <td><div class="node-title">${escapeHTML(node.name || "未命名")} ${selected}</div><div class="node-server">${escapeHTML(node.id)}</div></td>
-      <td><span class="pill">${escapeHTML(node.type || "-")}</span></td>
-      <td><div>${escapeHTML(group)}</div><div class="node-server">${escapeHTML(source?.name || "手动节点")}</div></td>
-      <td><div>${escapeHTML(node.server || "-")}</div><div class="node-server">端口 ${escapeHTML(node.port || "-")}</div></td>
-      <td><button class="small-btn" data-action="toggle-node" data-id="${escapeHTML(node.id)}">${node.enabled ? "已启用" : "已停用"}</button></td>
-      <td class="delay">${delay}</td>
-      <td><div class="row-actions"><button class="small-btn" data-action="test-node" data-method="ping" data-id="${escapeHTML(node.id)}" title="测试 Ping 平均延迟；注意境外节点可能由上游路由器代答，建议优先用 TCP 或 URLTest">Ping</button><button class="small-btn" data-action="test-node" data-method="tcp" data-id="${escapeHTML(node.id)}">TCP</button><button class="small-btn" data-action="test-node" data-method="urltest" data-id="${escapeHTML(node.id)}">URLTest</button><button class="small-btn" data-action="edit-node" data-id="${escapeHTML(node.id)}">编辑</button><button class="small-btn" data-action="copy-node" data-id="${escapeHTML(node.id)}">复制</button><button class="small-btn" data-action="move-node" data-direction="-1" data-id="${escapeHTML(node.id)}"${moveDisabled}${moveTitle}>上移</button><button class="small-btn" data-action="move-node" data-direction="1" data-id="${escapeHTML(node.id)}"${moveDisabled}${moveTitle}>下移</button><button class="small-btn danger" data-action="delete-node" data-id="${escapeHTML(node.id)}">删除</button></div></td>
+      <td class="drag-col col-drag">${handle}</td>
+      <td class="col-check"><input class="node-check" type="checkbox" value="${escapeHTML(node.id)}"${checked} aria-label="选择 ${escapeHTML(node.name || "节点")}"></td>
+      <td class="col-name" title="ID: ${escapeHTML(node.id)}"><div class="node-title">${escapeHTML(node.name || "未命名")} ${selected} ${detourBadge}</div><div class="node-meta-sub">${escapeHTML(metaSub)}</div></td>
+      <td class="col-proto"><span class="pill">${escapeHTML(node.type || "-")}</span></td>
+      <td class="col-group"><div>${escapeHTML(group)}</div><div class="node-server">${escapeHTML(source?.name || "手动节点")}</div></td>
+      <td class="col-server"><div>${escapeHTML(node.server || "-")}</div><div class="node-server">端口 ${escapeHTML(node.port || "-")}</div></td>
+      <td class="col-status"><button class="switch-btn" type="button" role="switch" aria-checked="${node.enabled ? "true" : "false"}" title="${node.enabled ? "已启用（点击停用）" : "已停用（点击启用）"}" aria-label="${escapeHTML(node.name || "节点")} 启用开关" data-action="toggle-node" data-id="${escapeHTML(node.id)}"></button></td>
+      <td class="delay col-delay">${delay}</td>
+      <td class="col-actions"><div class="row-actions"><button class="small-btn" data-action="test-node" data-method="urltest" data-id="${escapeHTML(node.id)}">URLTest</button><button class="small-btn" data-action="edit-node" data-id="${escapeHTML(node.id)}">编辑</button><button class="small-btn" data-action="node-more-menu" data-id="${escapeHTML(node.id)}" aria-haspopup="menu" aria-expanded="false" title="更多操作">···</button></div></td>
     </tr>`;
     })
     .join("");
@@ -148,6 +252,12 @@ function syncSelectAll() {
   const count = boxes.filter((box) => box.checked).length;
   all.checked = boxes.length > 0 && count === boxes.length;
   all.indeterminate = count > 0 && count < boxes.length;
+  const bar = $("nodeSelectionBar");
+  const label = $("nodeSelectionCount");
+  if (bar && label) {
+    bar.hidden = count === 0;
+    label.textContent = `已选 ${count} 个节点`;
+  }
 }
 
 function renderSubscriptions() {
@@ -305,6 +415,8 @@ function renderRoutingSettings() {
 
 function updateDNSFields() {
   const disabled = $("dnsMode").value === "disabled";
+  $("dnsSettings").classList.toggle("is-disabled", disabled);
+  if ($("dnsDisabledHint")) $("dnsDisabledHint").hidden = !disabled;
   $("dnsSettings")
     .querySelectorAll("input,select")
     .forEach((control) => {
@@ -363,20 +475,39 @@ function renderFailover() {
   renderFailoverStatus();
 }
 
+function initFailoverBackupPicker() {
+  if (!$("failoverBackupPicker")) return;
+  failoverBackupPicker = createSearchPicker({
+    rootEl: $("failoverBackupPicker"),
+    triggerEl: $("failoverBackupTrigger"),
+    menuEl: $("failoverBackupMenu"),
+    searchEl: $("failoverBackupSearch"),
+    listEl: $("failoverBackupList"),
+    emptyEl: $("failoverBackupEmpty"),
+    valueInputEl: $("failoverBackupAdd"),
+    placeholder: "无更多可选节点",
+    emptyText: "没有匹配的备用节点",
+    searchPlaceholder: "搜索备用节点名称或分组...",
+  });
+}
+
 function renderFailoverBackupList() {
   const enabledNodes = (appState.nodes || []).filter((n) => n.enabled);
   const chosen = new Set(failoverDraftBackups);
-  const addSelect = $("failoverBackupAdd");
   const candidates = enabledNodes.filter((n) => !chosen.has(n.id));
-  addSelect.innerHTML = candidates.length
-    ? candidates
-        .map(
-          (node) =>
-            `<option value="${escapeHTML(node.id)}">${escapeHTML(node.name || "未命名")} [${escapeHTML(node.type)}]</option>`,
-        )
-        .join("")
-    : '<option value="">无更多可选节点</option>';
-  addSelect.disabled = candidates.length === 0;
+  const opts = candidates.map((node) => ({
+    value: node.id,
+    label: `${node.name || "未命名"} [${node.type}]`,
+    sublabel: `${node.group || "未分组"}${node.server ? ` · ${node.server}:${node.port || "-"}` : ""}`,
+    searchText: `${node.name || ""} ${node.group || ""} ${node.type || ""} ${node.server || ""}`,
+  }));
+  const nextVal = candidates[0]?.id || "";
+  if (failoverBackupPicker) {
+    failoverBackupPicker.setOptions(opts, nextVal);
+    failoverBackupPicker.setDisabled(candidates.length === 0);
+  } else if ($("failoverBackupAdd")) {
+    $("failoverBackupAdd").value = nextVal;
+  }
 
   const list = $("failoverBackupList");
   if (!failoverDraftBackups.length) {
