@@ -2,6 +2,27 @@
 
 All notable changes to ArmWall will be documented in this file.
 
+## [Unreleased]
+
+## [0.9.2-dev] - 2026-12-29
+
+### Added
+- **In-panel online self-update (`self_update.go`, `self_update_task.go`)**: check GitHub Releases (with optional pre-release toggle), verify `SHA256SUMS` and ELF architecture, extract safely, run transactional backup/install with automatic rollback on failure, launch a detached `systemd-run` restart watchdog, and expose async task APIs (`POST /api/system/update/apply` returning `202 Accepted` and `GET /api/system/update/status`).
+- **Node list failover backup order badges**: displays ordered `备用 1`, `备用 2`, ... badges (`.pill.blue`) in「节点管理」for configured failover backup nodes, and `当前(备用 N)` when failover has hot-switched to that backup node.
+- **Regression tests**: added `audit_fix_test.go`, `self_update_test.go`, `tests/frontend-behavior-test.mjs`, and state-commit rollback coverage in `tests/gateway-test.sh`.
+
+### Fixed
+- **SQLite connection leak & revision monotonicity**: close `*sql.Rows` before returning on corrupted node payloads in `loadDB()`; compute `revision` monotonically from the database inside the write transaction (`saveDBPtr`) and return committed store snapshots on import/restore.
+- **Node/strategy/failover/ACL consistency & restorable backups**: add `StrategyGroup.Disabled` so degraded strategy groups remain restorable without being emitted to runtime config; refuse manual deletes/disables that would break enabled failover, strategy groups, or ACL rules with `409 Conflict`; support warning-based degradation on import/restore (`parseConfigArchiveWithWarnings`).
+- **Failover primary-as-backup validation**: reject failover configs where the only enabled backup is the current primary node (`countEffectiveFailoverBackups`), filter out the primary node in the picker UI, and warn if an existing draft includes it.
+- **Rule rollback ordering**: restore replaced `.srs` rule files before reloading `sing-box` on rollback (`persistStoreWithRuleRollback`), cover `bootstrapRules`, and remove stale `.bak.absent` markers.
+- **Failover status & banner**: prevent read-only `GET /api/failover/status` from overwriting `stopped` with `healthy`; prioritize `stopped` and `all_down` banners over `failed_over` and hide the failback button while stopped.
+- **Strict UDP detour validation**: require every enabled member of a strategy group used as a landing detour to support UDP relay (`udpOutboundAnyCannotRelay`), and validate all detours when enabling a single node.
+- **Self-update frontend verification**: poll task status and strictly verify `/api/state` version matches target version before reporting success; surface `failed`/`rolled_back` outcomes and post-restart proxy service warnings; resume active update tracking after tab refresh.
+- **Gateway atomic state commit**: atomically write `gateway.state` via `mktemp + chmod + mv -f` before reporting success, and roll back newly added routes, rules, and previous nftables table on write failure.
+- **Failover backup list invisible due to duplicate DOM ID**: renamed picker list ID to `failoverBackupPickerList` and added `TestEmbeddedIndexHTMLHasUniqueIDs`.
+- **Build & cache busting**: added `|| exit 1` to `Makefile` check loops, wired `tests/frontend-behavior-test.mjs` into `make test`, and bumped static asset query strings to `v=20261229-1`.
+
 ## [0.9.0] - 2026-12-12
 
 ### Added

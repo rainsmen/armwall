@@ -14,11 +14,12 @@ test:
 	test -z "$$($(GOFMT) -l *.go)"
 	$(GO) vet ./...
 	$(GO) test ./...
-	for script in web/js/*.js; do node --check "$$script"; done
-	for script in gateway.sh install.sh one-click-install.sh update-core.sh naive-supervisor.sh uninstall.sh; do sh -n "$$script"; done
+	for script in web/js/*.js; do node --check "$$script" || exit 1; done
+	for script in gateway.sh install.sh one-click-install.sh update-core.sh naive-supervisor.sh uninstall.sh; do sh -n "$$script" || exit 1; done
 	sh tests/one-click-install-test.sh
 	sh tests/update-core-metadata-test.sh
 	sh tests/gateway-test.sh
+	node tests/frontend-behavior-test.mjs
 	sh tests/naive-supervisor-test.sh
 
 release:

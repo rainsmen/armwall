@@ -87,8 +87,15 @@ $("configImportFile").addEventListener("change", async (event) => {
       }))
     )
       return;
-    await request("/api/config/import", { method: "POST", body: data });
-    toast("配置已导入");
+    const imported = await request("/api/config/import", {
+      method: "POST",
+      body: data,
+    });
+    if (imported && Array.isArray(imported.warnings) && imported.warnings.length) {
+      toast("配置已导入，但部分项已停用：" + imported.warnings.join("；"), true);
+    } else {
+      toast("配置已导入");
+    }
     await loadState(false);
     await loadBackups();
   } catch (error) {
@@ -125,6 +132,8 @@ initDrawers();
 initRowMenu();
 initRoutingSubtabs();
 initLogControls();
+initArmwallUpdateControls();
+resumeArmwallUpdateIfRunning();
 renderSites();
 initActiveNodePicker();
 initFailoverBackupPicker();

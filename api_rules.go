@@ -44,7 +44,7 @@ func apiRulesUpdate(w http.ResponseWriter, r *http.Request) {
 			st := current.RuleSettings[v.Tag]
 			st.LastUpdated = time.Now()
 			current.RuleSettings[v.Tag] = st
-			return persistStoreWithRuleChange(current, proxyRunningFn(), ruleChanged)
+			return persistStoreWithRuleRollback(current, proxyRunningFn(), ruleChanged, func() error { return restoreRuleBackups([]string{v.Tag}) })
 		})
 		if commitErr != nil {
 			if restoreErr := restoreRuleBackups([]string{v.Tag}); restoreErr != nil {

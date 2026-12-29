@@ -72,7 +72,10 @@ func normalizeStore(s *Store) {
 				group.Selected = group.NodeIDs[0]
 			}
 		}
-		existingOutbounds[group.ID] = true
+		group.Disabled = len(group.NodeIDs) == 0 || (group.Type != "selector" && len(group.NodeIDs) < 2)
+		if !group.Disabled {
+			existingOutbounds[group.ID] = true
+		}
 	}
 	if !existingOutbounds[s.TCPOutbound] {
 		s.TCPOutbound = ""
@@ -85,8 +88,37 @@ func normalizeStore(s *Store) {
 			s.ACLRules[i].Enabled = false
 		}
 	}
-	// Disable downstream chained nodes whose detour target is missing or disabled,
-	// preserving Detour so they never silently fall back to direct egress.
+	disableBrokenDetourNodes(s)
+	selectedOK = false
+	for _, node := range s.Nodes {
+		if node.ID == s.SelectedNode && node.Enabled {
+			selectedOK = true
+			break
+		}
+	}
+	normalizeFailoverSettings(&s.Failover, existingNodes)
+	// A failover with no distinct enabled backup can never form a chain; keep
+	// the settings/list but switch it off so backups remain restorable.
+	if s.Failover.Enabled && countEffectiveFailoverBackups(s.Failover, *s) == 0 {
+		s.Failover.Enabled = false
+	}
+	if selectedOK {
+		return
+	}
+	s.SelectedNode = ""
+	for _, node := range s.Nodes {
+		if node.Enabled {
+			s.SelectedNode = node.ID
+			break
+		}
+	}
+}
+
+// disableBrokenDetourNodes disables downstream chained nodes whose detour target
+// is missing or disabled, preserving Detour so they never silently fall back to
+// direct egress. It returns the names of the nodes it disabled.
+func disableBrokenDetourNodes(s *Store) []string {
+	var disabled []string
 	for {
 		enabledNodes := make(map[string]bool, len(s.Nodes))
 		for _, node := range s.Nodes {
@@ -99,6 +131,9 @@ func normalizeStore(s *Store) {
 			enabledOutbounds[id] = true
 		}
 		for _, group := range s.StrategyGroups {
+			if group.Disabled {
+				continue
+			}
 			for _, id := range group.NodeIDs {
 				if enabledNodes[id] {
 					enabledOutbounds[group.ID] = true
@@ -111,29 +146,12 @@ func normalizeStore(s *Store) {
 			detour := strings.TrimSpace(s.Nodes[i].Detour)
 			if s.Nodes[i].Enabled && detour != "" && (!enabledOutbounds[detour] || detour == s.Nodes[i].ID) {
 				s.Nodes[i].Enabled = false
+				disabled = append(disabled, s.Nodes[i].Name)
 				changed = true
 			}
 		}
 		if !changed {
-			break
-		}
-	}
-	selectedOK = false
-	for _, node := range s.Nodes {
-		if node.ID == s.SelectedNode && node.Enabled {
-			selectedOK = true
-			break
-		}
-	}
-	normalizeFailoverSettings(&s.Failover, existingNodes)
-	if selectedOK {
-		return
-	}
-	s.SelectedNode = ""
-	for _, node := range s.Nodes {
-		if node.Enabled {
-			s.SelectedNode = node.ID
-			break
+			return disabled
 		}
 	}
 }

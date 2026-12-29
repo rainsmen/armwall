@@ -208,6 +208,7 @@ func bootstrapRules() (int, error) {
 			return err
 		}
 		now := time.Now()
+		var fetched []string
 		for tag, setting := range s.RuleSettings {
 			if _, ok := ruleURLs[tag]; !ok {
 				continue
@@ -231,6 +232,7 @@ func bootstrapRules() (int, error) {
 			}
 			setting.LastUpdated = now
 			s.RuleSettings[tag] = setting
+			fetched = append(fetched, tag)
 			count++
 		}
 		if count == 0 && updateErr != nil {
@@ -249,9 +251,15 @@ func bootstrapRules() (int, error) {
 					current.RuleSettings[tag] = setting
 				}
 			}
-			return persistStoreWithRuleChange(current, proxyRunningFn(), true)
+			return persistStoreWithRuleRollback(current, proxyRunningFn(), true, func() error { return restoreRuleBackups(fetched) })
 		}); err != nil {
+			if restoreErr := restoreRuleBackups(fetched); restoreErr != nil {
+				err = fmt.Errorf("%v; %w", err, restoreErr)
+			}
 			updateErr = errors.Join(updateErr, err)
+			count = 0
+		} else if cleanupErr := cleanupRuleBackups(fetched); cleanupErr != nil {
+			updateErr = errors.Join(updateErr, cleanupErr)
 		}
 		return nil
 	})
@@ -298,6 +306,8 @@ func restoreRuleBackups(tags []string) error {
 		} else if os.IsNotExist(err) {
 			if _, markerErr := os.Stat(bak + ".absent"); markerErr == nil {
 				if removeErr := os.Remove(target); removeErr != nil && !os.IsNotExist(removeErr) {
+					errs = append(errs, tag+": "+removeErr.Error())
+				} else if removeErr := os.Remove(bak + ".absent"); removeErr != nil && !os.IsNotExist(removeErr) {
 					errs = append(errs, tag+": "+removeErr.Error())
 				}
 			} else if !os.IsNotExist(markerErr) {
@@ -429,7 +439,7 @@ func applyRuleUpdates(force bool) (int, error) {
 				setting.LastUpdated = s.RuleSettings[tag].LastUpdated
 				current.RuleSettings[tag] = setting
 			}
-			return persistStoreWithRuleChange(current, proxyRunningFn(), len(changed) > 0)
+			return persistStoreWithRuleRollback(current, proxyRunningFn(), len(changed) > 0, func() error { return restoreRuleBackups(changed) })
 		})
 		if commitErr != nil {
 			if restoreErr := restoreRuleBackups(updated); restoreErr != nil {

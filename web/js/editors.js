@@ -463,6 +463,17 @@ async function saveFailoverSubmit() {
     test_url: $("failoverTestURL").value.trim(),
     backup_node_ids: [...failoverDraftBackups],
   };
+  if (payload.enabled) {
+    const nodeByID = new Map((appState.nodes || []).map((n) => [n.id, n]));
+    const usable = payload.backup_node_ids.filter((id) => {
+      const n = nodeByID.get(id);
+      return n && n.enabled && id !== appState.selected_node;
+    });
+    if (!usable.length) {
+      toast("启用故障转移前，请至少添加 1 个已启用且不是当前主节点的备用节点", true);
+      return;
+    }
+  }
   try {
     const res = await request("/api/failover", {
       method: "POST",

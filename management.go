@@ -42,69 +42,85 @@ func marshalConfigArchive(s Store) ([]byte, error) {
 }
 
 func parseConfigArchive(data []byte) (Store, error) {
+	s, _, err := parseConfigArchiveWithWarnings(data)
+	return s, err
+}
+
+// parseConfigArchiveWithWarnings parses and validates an archive. Dependants
+// broken by earlier node deletions/disables (small strategy groups, ACL rules,
+// failover lists, chained nodes) are degraded to disabled with a warning
+// instead of rejecting the whole archive, so such backups stay restorable.
+func parseConfigArchiveWithWarnings(data []byte) (Store, []string, error) {
 	var envelope struct {
 		Format string          `json:"format"`
 		Store  json.RawMessage `json:"store"`
 	}
 	if err := json.Unmarshal(data, &envelope); err != nil {
-		return Store{}, fmt.Errorf("invalid configuration JSON: %w", err)
+		return Store{}, nil, fmt.Errorf("invalid configuration JSON: %w", err)
 	}
 	var s Store
 	if envelope.Format != "" || len(envelope.Store) > 0 {
 		if envelope.Format != configArchiveFormat || len(envelope.Store) == 0 {
-			return Store{}, fmt.Errorf("unsupported configuration format")
+			return Store{}, nil, fmt.Errorf("unsupported configuration format")
 		}
 		if err := json.Unmarshal(envelope.Store, &s); err != nil {
-			return Store{}, fmt.Errorf("invalid configuration store: %w", err)
+			return Store{}, nil, fmt.Errorf("invalid configuration store: %w", err)
 		}
 	} else if err := json.Unmarshal(data, &s); err != nil {
-		return Store{}, fmt.Errorf("invalid configuration store: %w", err)
+		return Store{}, nil, fmt.Errorf("invalid configuration store: %w", err)
 	}
-	if err := validateImportedStore(&s); err != nil {
-		return Store{}, err
+	warnings, err := validateImportedStoreWithWarnings(&s)
+	if err != nil {
+		return Store{}, nil, err
 	}
-	return s, nil
+	return s, warnings, nil
 }
 
 func validateImportedStore(s *Store) error {
+	_, err := validateImportedStoreWithWarnings(s)
+	return err
+}
+
+func validateImportedStoreWithWarnings(s *Store) ([]string, error) {
+	var warnings []string
 	if len(s.Nodes) > 10000 || len(s.Subscriptions) > 1000 || len(s.StrategyGroups) > 1000 || len(s.ACLRules) > 1000 {
-		return fmt.Errorf("configuration contains too many records")
+		return nil, fmt.Errorf("configuration contains too many records")
 	}
 	if s.Mode == "" {
 		s.Mode = "bypass_cn"
 	}
 	if s.Mode != "bypass_cn" && s.Mode != "gfw" && s.Mode != "global" {
-		return fmt.Errorf("invalid routing mode")
+		return nil, fmt.Errorf("invalid routing mode")
 	}
 	if s.ProxyPort == 0 {
 		s.ProxyPort = 11080
 	}
 	if s.ProxyPort < 1 || s.ProxyPort > 65535 {
-		return fmt.Errorf("invalid proxy port")
+		return nil, fmt.Errorf("invalid proxy port")
 	}
 	if err := validateProxyPort(s.ProxyPort); err != nil {
-		return err
+		return nil, err
 	}
 	if s.LogLevel == "" {
 		s.LogLevel = "info"
 	}
 	if !map[string]bool{"trace": true, "debug": true, "info": true, "warn": true, "error": true}[s.LogLevel] {
-		return fmt.Errorf("invalid log level")
+		return nil, fmt.Errorf("invalid log level")
 	}
 	normalizeRuleSettings(s)
 	s.ForceProxyDomains = normalizeForceProxyDomains(s.ForceProxyDomains)
 	if err := validateForceProxyDomains(s.ForceProxyDomains); err != nil {
-		return err
+		return nil, err
 	}
 	for tag, setting := range s.RuleSettings {
 		if _, ok := ruleURLs[tag]; !ok {
-			return fmt.Errorf("unknown rule setting: %s", tag)
+			return nil, fmt.Errorf("unknown rule setting: %s", tag)
 		}
 		if setting.UpdateHours < 1 || setting.UpdateHours > 168 {
-			return fmt.Errorf("invalid update interval for rule %s", tag)
+			return nil, fmt.Errorf("invalid update interval for rule %s", tag)
 		}
 		if setting.BackupURL != "" && !httpsURL(setting.BackupURL) {
-			return fmt.Errorf("invalid backup URL for rule %s", tag)
+			return nil, fmt.Errorf("invalid backup URL for rule %s", tag)
 		}
 	}
 	seenNodes := map[string]bool{}
@@ -112,10 +128,10 @@ func validateImportedStore(s *Store) error {
 	for i := range s.Nodes {
 		node := &s.Nodes[i]
 		if node.ID == "" || node.ID == "direct" || node.ID == "block" || node.ID == failoverOutboundTag || seenNodes[node.ID] {
-			return fmt.Errorf("invalid or duplicate node id")
+			return nil, fmt.Errorf("invalid or duplicate node id")
 		}
 		if err := validateNode(node); err != nil {
-			return fmt.Errorf("node %q: %w", node.Name, err)
+			return nil, fmt.Errorf("node %q: %w", node.Name, err)
 		}
 		seenNodes[node.ID] = true
 	}
@@ -128,13 +144,13 @@ func validateImportedStore(s *Store) error {
 		sub.URL = strings.TrimSpace(sub.URL)
 		u, err := url.Parse(sub.URL)
 		if sub.ID == "" || sub.Name == "" || seenSubscriptions[sub.ID] || seenURLs[sub.URL] || err != nil || u.Scheme != "https" || u.Hostname() == "" {
-			return fmt.Errorf("invalid or duplicate subscription")
+			return nil, fmt.Errorf("invalid or duplicate subscription")
 		}
 		if sub.UpdateHours == 0 {
 			sub.UpdateHours = 6
 		}
 		if sub.UpdateHours < 1 || sub.UpdateHours > 168 {
-			return fmt.Errorf("invalid subscription update interval")
+			return nil, fmt.Errorf("invalid subscription update interval")
 		}
 		seenSubscriptions[sub.ID] = true
 		seenURLs[sub.URL] = true
@@ -143,32 +159,88 @@ func validateImportedStore(s *Store) error {
 	for i := range s.StrategyGroups {
 		group := &s.StrategyGroups[i]
 		if group.ID == "" || group.ID == "direct" || group.ID == "block" || group.ID == failoverOutboundTag || seenNodes[group.ID] || seenGroups[group.ID] {
-			return fmt.Errorf("invalid or duplicate strategy id")
+			return nil, fmt.Errorf("invalid or duplicate strategy id")
+		}
+		if !group.Disabled && importedGroupTooSmall(group, *s) {
+			group.Disabled = true
+			warnings = append(warnings, fmt.Sprintf("策略组 %q 成员不足，已导入为停用状态", group.Name))
 		}
 		if err := validateStrategyGroup(group, *s); err != nil {
-			return fmt.Errorf("strategy %q: %w", group.Name, err)
+			return nil, fmt.Errorf("strategy %q: %w", group.Name, err)
 		}
 		seenGroups[group.ID] = true
 	}
 	for i := range s.ACLRules {
+		if s.ACLRules[i].Enabled && !validOutboundTags(*s)[s.ACLRules[i].Outbound] {
+			s.ACLRules[i].Enabled = false
+			warnings = append(warnings, fmt.Sprintf("ACL 规则 %q 的出站已不存在或已停用，已导入为停用状态", s.ACLRules[i].Name))
+		}
 		if s.ACLRules[i].ID == "" {
-			return fmt.Errorf("ACL rule id is required")
+			return nil, fmt.Errorf("ACL rule id is required")
 		}
 		if err := validateACLRule(&s.ACLRules[i], *s); err != nil {
-			return fmt.Errorf("ACL %q: %w", s.ACLRules[i].Name, err)
+			return nil, fmt.Errorf("ACL %q: %w", s.ACLRules[i].Name, err)
 		}
 	}
 	if err := validateDNSSettings(&s.DNS); err != nil {
-		return err
+		return nil, err
 	}
+	warnings = append(warnings, degradeImportedFailover(s)...)
 	if err := validateFailoverSettings(&s.Failover, *s); err != nil {
-		return err
+		return nil, err
+	}
+	for _, name := range disableBrokenDetourNodes(s) {
+		warnings = append(warnings, fmt.Sprintf("节点 %q 的链式上游已不存在或已停用，已导入为停用状态", name))
 	}
 	if err := validateAllNodeDetours(*s); err != nil {
-		return err
+		return nil, err
 	}
 	normalizeStore(s)
-	return nil
+	return warnings, nil
+}
+
+func importedGroupTooSmall(group *StrategyGroup, s Store) bool {
+	existing := make(map[string]bool, len(s.Nodes))
+	for _, n := range s.Nodes {
+		existing[n.ID] = true
+	}
+	seen := map[string]bool{}
+	for _, id := range group.NodeIDs {
+		if existing[id] {
+			seen[id] = true
+		}
+	}
+	t := strings.ToLower(strings.TrimSpace(group.Type))
+	return len(seen) == 0 || (t != "selector" && len(seen) < 2)
+}
+
+// degradeImportedFailover drops unknown backup ids and switches failover off
+// when no usable distinct backup remains, returning warnings.
+func degradeImportedFailover(s *Store) []string {
+	var warnings []string
+	existing := make(map[string]bool, len(s.Nodes))
+	for _, n := range s.Nodes {
+		existing[n.ID] = true
+	}
+	kept := s.Failover.BackupNodeIDs[:0:0]
+	dropped := 0
+	for _, raw := range s.Failover.BackupNodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "direct" || id == "block" || id == failoverOutboundTag || existing[id] || id == "" {
+			kept = append(kept, raw)
+		} else {
+			dropped++
+		}
+	}
+	s.Failover.BackupNodeIDs = kept
+	if dropped > 0 {
+		warnings = append(warnings, fmt.Sprintf("故障转移已移除 %d 个不存在的备用节点", dropped))
+	}
+	if s.Failover.Enabled && countEffectiveFailoverBackups(s.Failover, *s) == 0 {
+		s.Failover.Enabled = false
+		warnings = append(warnings, "故障转移没有可用的备用节点，已导入为停用状态")
+	}
+	return warnings
 }
 
 func createConfigBackup(s Store, prefix string) (backupInfo, error) {

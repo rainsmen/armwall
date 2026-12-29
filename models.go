@@ -65,6 +65,10 @@ type StrategyGroup struct {
 	TestURL     string   `json:"test_url"`
 	IntervalSec int      `json:"interval_sec"`
 	ToleranceMS int      `json:"tolerance_ms"`
+	// Disabled marks a group that lost members (deleted nodes) and no longer
+	// satisfies the minimum size. It is kept so backups stay restorable and is
+	// never emitted into the runtime config.
+	Disabled bool `json:"disabled,omitempty"`
 }
 
 type ACLRule struct {

@@ -101,6 +101,7 @@ function sortedForDisplay(nodes) {
 let rawLogText = "";
 let logLevelFilter = "all";
 let logSearchQuery = "";
+let logRawFormat = false;
 
 function latencyClass(ms) {
   if (ms === null || ms === undefined || Number.isNaN(ms)) return "";
@@ -192,6 +193,112 @@ function classifyLogLine(line) {
   return "other";
 }
 
+function buildNodeNameMap() {
+  const map = new Map();
+  for (const node of appState?.nodes || []) {
+    if (node && node.id && node.name) {
+      map.set(node.id, node.name);
+    }
+  }
+  return map;
+}
+
+function formatLogMessageWithNodes(text, nodeNames) {
+  if (!nodeNames || !nodeNames.size) {
+    return { html: escapeHTML(text), plain: text };
+  }
+  const re = /\b(?:sub|node)-\d+\b/g;
+  let last = 0;
+  let html = "";
+  let plain = "";
+  let match;
+  while ((match = re.exec(text)) !== null) {
+    if (match.index > last) {
+      const seg = text.slice(last, match.index);
+      html += escapeHTML(seg);
+      plain += seg;
+    }
+    const id = match[0];
+    const name = nodeNames.get(id);
+    if (name) {
+      html += `<span class="log-node" title="${escapeHTML(`节点 ID: ${id}`)}">${escapeHTML(name)}</span>`;
+      plain += name;
+    } else {
+      html += escapeHTML(id);
+      plain += id;
+    }
+    last = re.lastIndex;
+  }
+  if (last < text.length) {
+    const tail = text.slice(last);
+    html += escapeHTML(tail);
+    plain += tail;
+  }
+  return { html, plain };
+}
+
+function normalizeOffsetTZ(offset) {
+  return offset.length === 5 ? `${offset.slice(0, 3)}:${offset.slice(3)}` : offset;
+}
+
+function formatLogLine(rawLine, nodeNames) {
+  const singBoxMatch = rawLine.match(
+    /^([+-]\d{2}:?\d{2})\s+(\d{4}-\d{2}-\d{2})\s+(\d{2}:\d{2}:\d{2})\s+(TRACE|DEBUG|INFO|WARN(?:ING)?|ERROR|FATAL|PANIC)\s+(?:\[(\d+)\s+([^\]]+)\]\s+)?(.*)$/,
+  );
+  if (singBoxMatch) {
+    const [, offset, datePart, timePart, level, connID, dur, body] = singBoxMatch;
+    const rawStamp = `${offset} ${datePart} ${timePart}`;
+    const parsed = new Date(`${datePart}T${timePart}${normalizeOffsetTZ(offset)}`);
+    const ts = Number.isNaN(parsed.getTime())
+      ? `${datePart} ${timePart}`
+      : formatLocalTimestamp(parsed);
+    const msg = formatLogMessageWithNodes(body, nodeNames);
+    const durHTML = dur
+      ? ` <span class="log-dur" title="${escapeHTML(`连接 ID: ${connID} · 耗时: ${dur}`)}">${escapeHTML(dur)}</span>`
+      : "";
+    const durPlain = dur ? ` [${dur}]` : "";
+    return {
+      html: `<span class="log-ts" title="${escapeHTML(`原始时间: ${rawStamp}`)}">${escapeHTML(ts)}</span> <span class="log-lvl">${escapeHTML(level)}</span>${durHTML} <span class="log-msg">${msg.html}</span>`,
+      plain: `${ts} ${level}${durPlain} ${msg.plain}`,
+    };
+  }
+
+  const isoMatch = rawLine.match(
+    /^(\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2}))\s+(.*)$/,
+  );
+  if (isoMatch) {
+    const [, rawTS, body] = isoMatch;
+    const parsed = new Date(rawTS);
+    if (!Number.isNaN(parsed.getTime())) {
+      const ts = formatLocalTimestamp(parsed);
+      const msg = formatLogMessageWithNodes(body, nodeNames);
+      return {
+        html: `<span class="log-ts" title="${escapeHTML(`原始时间: ${rawTS}`)}">${escapeHTML(ts)}</span> <span class="log-msg">${msg.html}</span>`,
+        plain: `${ts} ${msg.plain}`,
+      };
+    }
+  }
+
+  const epochMatch = rawLine.match(/^(\d{10}|\d{13})(\s+.*)$/);
+  if (epochMatch) {
+    const [, rawEpoch, rest] = epochMatch;
+    const ms = rawEpoch.length === 13 ? Number(rawEpoch) : Number(rawEpoch) * 1000;
+    const parsed = new Date(ms);
+    if (!Number.isNaN(parsed.getTime()) && parsed.getFullYear() >= 2000 && parsed.getFullYear() <= 2100) {
+      const ts = formatLocalTimestamp(parsed);
+      const body = rest.trimStart();
+      const msg = formatLogMessageWithNodes(body, nodeNames);
+      return {
+        html: `<span class="log-ts" title="${escapeHTML(`原始时间戳: ${rawEpoch}`)}">${escapeHTML(ts)}</span> <span class="log-msg">${msg.html}</span>`,
+        plain: `${ts} ${msg.plain}`,
+      };
+    }
+  }
+
+  const msg = formatLogMessageWithNodes(rawLine, nodeNames);
+  return { html: msg.html, plain: msg.plain };
+}
+
 function renderFilteredLogs() {
   const out = $("logOut");
   if (!out) return;
@@ -201,26 +308,37 @@ function renderFilteredLogs() {
     return;
   }
   const keyword = logSearchQuery.trim().toLowerCase();
+  const nodeNames = logRawFormat ? null : buildNodeNameMap();
   const lines = text.split(/\r?\n/);
-  const filtered = lines.filter((line) => {
+  const rendered = [];
+  for (const line of lines) {
+    if (!line && !logRawFormat) continue;
     if (logLevelFilter !== "all") {
       const level = classifyLogLine(line);
-      if (level !== logLevelFilter) return false;
+      if (level !== logLevelFilter) continue;
     }
-    if (keyword && !line.toLowerCase().includes(keyword)) return false;
-    return true;
-  });
-  if (!filtered.length) {
+    const level = classifyLogLine(line);
+    const cls = level === "other" ? "log-line" : `log-line is-${level}`;
+    if (logRawFormat) {
+      if (keyword && !line.toLowerCase().includes(keyword)) continue;
+      rendered.push(`<span class="${cls}">${escapeHTML(line || " ")}</span>`);
+    } else {
+      const formatted = formatLogLine(line, nodeNames);
+      if (
+        keyword &&
+        !line.toLowerCase().includes(keyword) &&
+        !formatted.plain.toLowerCase().includes(keyword)
+      ) {
+        continue;
+      }
+      rendered.push(`<span class="${cls}">${formatted.html}</span>`);
+    }
+  }
+  if (!rendered.length) {
     out.innerHTML = `<span class="log-line">没有匹配当前筛选条件的日志行。</span>`;
     return;
   }
-  out.innerHTML = filtered
-    .map((line) => {
-      const level = classifyLogLine(line);
-      const cls = level === "other" ? "log-line" : `log-line is-${level}`;
-      return `<span class="${cls}">${escapeHTML(line || " ")}</span>`;
-    })
-    .join("\n");
+  out.innerHTML = rendered.join("");
   if ($("logAutoScroll")?.checked) {
     out.scrollTop = out.scrollHeight;
   }
@@ -273,6 +391,14 @@ function initLogControls() {
       filters.querySelectorAll("[data-log-filter]").forEach((el) => {
         el.classList.toggle("active", el === btn);
       });
+      renderFilteredLogs();
+    });
+  }
+  const rawToggle = $("logRawFormat");
+  if (rawToggle) {
+    rawToggle.checked = logRawFormat;
+    rawToggle.addEventListener("change", () => {
+      logRawFormat = Boolean(rawToggle.checked);
       renderFilteredLogs();
     });
   }
@@ -552,4 +678,305 @@ function changeToken(event) {
     $("tokenForm").reset();
     toast("管理 Token 已修改，其他已打开的页面需要重新输入");
   }).catch((error) => toast(error.message, true));
+}
+
+const armwallPrereleaseKey = "armwall_update_prerelease";
+let armwallUpdateInfo = null;
+
+function initArmwallUpdateControls() {
+  const box = $("updateIncludePrerelease");
+  if (!box) return;
+  try {
+    box.checked = localStorage.getItem(armwallPrereleaseKey) === "1";
+  } catch (_) {}
+  box.addEventListener("change", () => {
+    try {
+      localStorage.setItem(armwallPrereleaseKey, box.checked ? "1" : "0");
+    } catch (_) {}
+    armwallUpdateInfo = null;
+    const applyBtn = $("applyArmwallUpdateBtn");
+    if (applyBtn) applyBtn.disabled = true;
+    const boxOut = $("armwallUpdateResult");
+    if (boxOut) {
+      boxOut.innerHTML = `<p class="hint">预发布选项已调整，请重新点击「检查更新」。</p>`;
+    }
+  });
+}
+
+function renderArmwallUpdateResult(info) {
+  const out = $("armwallUpdateResult");
+  const applyBtn = $("applyArmwallUpdateBtn");
+  if (!out) return;
+  const canApply = Boolean(info && info.update_available && info.asset_ready);
+  if (applyBtn) applyBtn.disabled = !canApply;
+  if (!info || !info.tag) {
+    const errText = info?.asset_error || "未查询到可用发布版本。";
+    out.innerHTML = `<div class="update-summary"><span class="pill yellow">无可用版本</span><span>${escapeHTML(errText)}</span></div>`;
+    return;
+  }
+  const channelBadge = info.prerelease
+    ? '<span class="pill yellow">Beta / Pre-release</span>'
+    : '<span class="pill green">正式版</span>';
+  let statusBadge = '<span class="pill green">已是最新版本</span>';
+  if (info.update_available && info.asset_ready) {
+    statusBadge = '<span class="pill yellow">发现新版本</span>';
+  } else if (info.update_available && !info.asset_ready) {
+    statusBadge = '<span class="pill red">安装包暂不可用</span>';
+  }
+  const releaseLink = info.release_url
+    ? `<a class="update-link" href="${escapeHTML(info.release_url)}" target="_blank" rel="noopener noreferrer">${escapeHTML(info.tag)} ↗</a>`
+    : escapeHTML(info.tag);
+  const rows = [
+    ["当前版本", `${info.current_version || "-"}${info.arch ? ` (${info.arch})` : ""}`],
+    ["最新发布", info.name && info.name !== info.tag ? `${info.tag} · ${info.name}` : info.tag],
+    ["发布时间", info.published_at ? formatDate(info.published_at) : "-"],
+    ["安装包校验", info.asset_ready ? "已就绪（含 SHA256SUMS 与配套脚本）" : info.asset_error || "缺少当前架构发布资产"],
+  ];
+  const rowsHTML = rows
+    .map(
+      ([label, val]) =>
+        `<div class="diag-meta-row"><dt>${escapeHTML(label)}</dt><dd>${escapeHTML(val)}</dd></div>`,
+    )
+    .join("");
+  const notesHTML = info.release_notes
+    ? `<div class="update-notes-wrap"><h3 class="update-notes-title">更新说明</h3><pre class="update-notes">${escapeHTML(info.release_notes)}</pre></div>`
+    : "";
+  out.innerHTML = `<div class="update-summary">${statusBadge}${channelBadge}<span>目标版本：${releaseLink}</span></div>
+    <dl class="diag-meta">${rowsHTML}</dl>
+    ${notesHTML}`;
+}
+
+async function checkArmwallUpdate(button) {
+  const out = $("armwallUpdateResult");
+  const applyBtn = $("applyArmwallUpdateBtn");
+  const includePrerelease = Boolean($("updateIncludePrerelease")?.checked);
+  const old = button ? button.textContent : "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "检查中...";
+  }
+  if (applyBtn) applyBtn.disabled = true;
+  if (out) out.innerHTML = '<p class="hint">正在查询 GitHub 最新发布信息...</p>';
+  try {
+    const info = await request("/api/system/update/check", {
+      method: "POST",
+      body: { include_prerelease: includePrerelease },
+      timeoutMs: 30000,
+    });
+    armwallUpdateInfo = info;
+    renderArmwallUpdateResult(info);
+    if (info.update_available) {
+      toast(`发现新版本 ${info.tag}`, "success");
+    } else {
+      toast("当前已是最新版本");
+    }
+  } catch (error) {
+    armwallUpdateInfo = null;
+    if (out) {
+      out.innerHTML = `<div class="update-summary"><span class="pill red">检查失败</span><span>${escapeHTML(error.message)}</span></div>`;
+    }
+    toast(error.message, true);
+  } finally {
+    if (button) {
+      button.disabled = false;
+      button.textContent = old;
+    }
+  }
+}
+
+function normalizeVersionTag(value) {
+  return String(value || "")
+    .trim()
+    .replace(/^[vV]/, "");
+}
+
+// pollArmwallUpdate follows a background update task until it reaches a
+// terminal outcome. Success is only reported once /api/state reports the target
+// version; any process that answers with another version is NOT a success.
+async function pollArmwallUpdate({
+  taskID,
+  expectedVersion,
+  onProgress,
+  sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms)),
+  intervalMs = 1500,
+  maxAttempts = 200,
+}) {
+  const expected = normalizeVersionTag(expectedVersion);
+  let lastObservedVersion = "";
+  let lastTask = null;
+  for (let i = 0; i < maxAttempts; i++) {
+    await sleep(intervalMs);
+    try {
+      const status = await request(
+        `/api/system/update/status?id=${encodeURIComponent(taskID)}`,
+        { background: true, timeoutMs: 3000 },
+      );
+      if (status && status.task) {
+        lastTask = status.task;
+        if (onProgress) onProgress(lastTask);
+        if (lastTask.state === "failed" || lastTask.state === "rolled_back") {
+          return { outcome: lastTask.state, task: lastTask, lastObservedVersion };
+        }
+      }
+    } catch (_) {
+      // Service is restarting.
+    }
+    try {
+      const state = await request("/api/state", {
+        background: true,
+        timeoutMs: 3000,
+      });
+      if (state && state.version) {
+        lastObservedVersion = state.version;
+        if (normalizeVersionTag(state.version) === expected) {
+          let warning = "";
+          const preActive = (lastTask && lastTask.pre_active_services) || [];
+          if (preActive.includes("armwall-sing-box.service")) {
+            let svc = "";
+            for (let k = 0; k < 10; k++) {
+              try {
+                svc = String(
+                  await request("/api/service/status", { background: true, timeoutMs: 3000 }, true),
+                ).trim();
+              } catch (_) {
+                svc = "";
+              }
+              if (svc !== "activating" && svc !== "") break;
+              await sleep(1000);
+            }
+            if (svc !== "active") {
+              warning = `代理服务当前状态为 ${svc || "未知"}，请检查`;
+            }
+          }
+          return { outcome: "completed", version: state.version, warning, task: lastTask, lastObservedVersion };
+        }
+      }
+    } catch (_) {
+      // Still restarting.
+    }
+  }
+  return { outcome: "timeout", task: lastTask, lastObservedVersion };
+}
+
+function renderArmwallUpdateOutcome(result, expectedVersion) {
+  const out = $("armwallUpdateResult");
+  const set = (cls, label, msg) => {
+    if (out) {
+      out.innerHTML = `<div class="update-summary"><span class="pill ${cls}">${escapeHTML(label)}</span><span>${escapeHTML(msg)}</span></div>`;
+    }
+  };
+  switch (result.outcome) {
+    case "completed":
+      set(
+        result.warning ? "yellow" : "green",
+        "更新完成",
+        `已重启并运行 ${result.version}（目标 ${expectedVersion}）${result.warning ? "；" + result.warning : ""}`,
+      );
+      toast(`ArmWall 已升级至 ${result.version}`, result.warning ? true : "success");
+      break;
+    case "rolled_back":
+      set("red", "已回滚", (result.task && (result.task.message || result.task.error)) || "更新失败，已回滚到旧版本");
+      toast("更新失败，已自动回滚到旧版本", true);
+      break;
+    case "failed":
+      set("red", "更新失败", (result.task && (result.task.message + (result.task.error ? `：${result.task.error}` : ""))) || "更新失败");
+      toast("更新失败：" + ((result.task && result.task.message) || ""), true);
+      break;
+    default:
+      set(
+        "red",
+        "等待超时",
+        `未确认升级到 ${expectedVersion}，最后观察到的版本：${result.lastObservedVersion || "无响应"}，请稍后刷新页面确认`,
+      );
+      toast("未能确认升级结果，请稍后刷新页面", true);
+  }
+}
+
+async function waitForArmwallReconnect(expectedVersion, taskID) {
+  const result = await pollArmwallUpdate({
+    taskID,
+    expectedVersion,
+    onProgress: (task) => {
+      const out = $("armwallUpdateResult");
+      if (out && task.state === "running") {
+        out.innerHTML = `<div class="update-summary"><span class="pill yellow">${escapeHTML(task.stage || "更新中")}</span><span>${escapeHTML(task.message || "")}</span></div>`;
+      }
+    },
+  });
+  if (result.outcome === "completed") {
+    await loadState(false);
+    armwallUpdateInfo = null;
+  }
+  renderArmwallUpdateOutcome(result, expectedVersion);
+  return result;
+}
+
+// A refreshed tab picks up an update task that is still running.
+async function resumeArmwallUpdateIfRunning() {
+  try {
+    const status = await request("/api/system/update/status", {
+      background: true,
+      timeoutMs: 3000,
+    });
+    const task = status && status.task;
+    if (task && task.state === "running") {
+      await waitForArmwallReconnect(task.target_version, task.task_id);
+    }
+  } catch (_) {
+    // No task, or service unreachable.
+  }
+}
+
+async function applyArmwallUpdate(button) {
+  if (!armwallUpdateInfo || !armwallUpdateInfo.update_available || !armwallUpdateInfo.asset_ready) {
+    toast("请先检查并确认存在可用的新版本", true);
+    return;
+  }
+  const targetTag = armwallUpdateInfo.tag;
+  const includePrerelease = Boolean($("updateIncludePrerelease")?.checked);
+  const preWarning = armwallUpdateInfo.prerelease
+    ? "注意：目标版本为 Beta / Pre-release 预发布版本。"
+    : "";
+  const confirmed = await showConfirmModal({
+    title: "在线更新 ArmWall",
+    message: `确认从 ${armwallUpdateInfo.current_version || "-"} 更新至 ${targetTag}？${preWarning}更新完成后会自动重启 ArmWall 服务。`,
+    confirmText: "开始更新",
+    danger: false,
+  });
+  if (!confirmed) return;
+
+  const out = $("armwallUpdateResult");
+  const checkBtn = $("checkArmwallUpdateBtn");
+  const old = button ? button.textContent : "";
+  if (button) {
+    button.disabled = true;
+    button.textContent = "更新中...";
+  }
+  if (checkBtn) checkBtn.disabled = true;
+  if (out) {
+    out.innerHTML = `<div class="update-summary"><span class="pill yellow">正在更新</span><span>正在下载、校验 SHA256 与安装 ${escapeHTML(targetTag)}，请勿关闭页面...</span></div>`;
+  }
+  try {
+    const res = await request("/api/system/update/apply", {
+      method: "POST",
+      body: { include_prerelease: includePrerelease, tag: targetTag },
+      timeoutMs: 60000,
+    });
+    if (!res || !res.task_id) throw new Error("服务端未返回更新任务");
+    if (out) {
+      out.innerHTML = `<div class="update-summary"><span class="pill yellow">更新中</span><span>${escapeHTML(res.message || "更新任务已开始")}</span></div>`;
+    }
+    await waitForArmwallReconnect(res.task?.target_version || targetTag, res.task_id);
+  } catch (error) {
+    if (out) {
+      out.innerHTML = `<div class="update-summary"><span class="pill red">更新失败</span><span>${escapeHTML(error.message)}</span></div>`;
+    }
+    toast(error.message, true);
+  } finally {
+    if (checkBtn) checkBtn.disabled = false;
+    if (button) {
+      button.textContent = old;
+      button.disabled = !Boolean(armwallUpdateInfo && armwallUpdateInfo.update_available && armwallUpdateInfo.asset_ready);
+    }
+  }
 }

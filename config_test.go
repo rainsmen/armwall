@@ -54,7 +54,7 @@ func TestNormalizeTransportAndConfigOmission(t *testing.T) {
 	// Verify sing-box config generation does not render "transport" block when transport is empty or tcp
 	gen := config(Store{Mode: "global", SelectedNode: nodes[0].ID, Nodes: nodes})
 	outbounds := gen["outbounds"].([]any)
-	nodeOutbound := outbounds[2].(map[string]any)
+	nodeOutbound := outbounds[1].(map[string]any)
 	if nodeOutbound["transport"] != nil {
 		t.Fatalf("config should not contain transport object for tcp, got: %+v", nodeOutbound["transport"])
 	}
@@ -69,7 +69,7 @@ func TestNormalizeTransportAndConfigOmission(t *testing.T) {
 func TestRealityOutboundDefaultsToUTLS(t *testing.T) {
 	node := Node{ID: "reality", Name: "Reality", Type: "vless", Server: "example.com", Port: 443, UUID: "11111111-1111-1111-1111-111111111111", TLS: true, RealityPublicKey: "jNXHtI83KYx3XXLs6VJZMBpTqJ8xIuVKvvKDPOv-gRs", RealityShortID: "0123456789abcdef", Enabled: true}
 	generated := config(Store{Mode: "global", SelectedNode: node.ID, Nodes: []Node{node}})
-	outbound := generated["outbounds"].([]any)[2].(map[string]any)
+	outbound := generated["outbounds"].([]any)[1].(map[string]any)
 	tls := outbound["tls"].(map[string]any)
 	utls := tls["utls"].(map[string]any)
 	if !utls["enabled"].(bool) || utls["fingerprint"] != "chrome" || tls["reality"] == nil {
@@ -575,10 +575,18 @@ func TestNaiveTCPOutboundBlocksUDP(t *testing.T) {
 		if geoIndex >= 0 && udpIndex < geoIndex {
 			t.Fatalf("the UDP rule must follow the China rules so domestic UDP stays direct: udp=%d geoip=%d", udpIndex, geoIndex)
 		}
-		return rules[udpIndex].(map[string]any)["outbound"].(string), true
+		rule := rules[udpIndex].(map[string]any)
+		if action, _ := rule["action"].(string); action == "reject" {
+			if _, hasOutbound := rule["outbound"]; hasOutbound {
+				t.Fatalf("reject action rule must not set outbound: %+v", rule)
+			}
+			return "reject", true
+		}
+		out, _ := rule["outbound"].(string)
+		return out, true
 	}
-	if target, found := udpRule(s); !found || target != "block" {
-		t.Fatalf("UDP through a naive node must be blocked, got %q (found=%v)", target, found)
+	if target, found := udpRule(s); !found || target != "reject" {
+		t.Fatalf("UDP through a naive node must be rejected, got %q (found=%v)", target, found)
 	}
 	s.UDPOutbound = "n2"
 	if target, found := udpRule(s); !found || target != "n2" {
@@ -586,12 +594,74 @@ func TestNaiveTCPOutboundBlocksUDP(t *testing.T) {
 	}
 	s.UDPOutbound = ""
 	s.Mode = "bypass_cn"
-	if target, found := udpRule(s); !found || target != "block" {
-		t.Fatalf("bypass_cn must block naive UDP, got %q (found=%v)", target, found)
+	if target, found := udpRule(s); !found || target != "reject" {
+		t.Fatalf("bypass_cn must reject naive UDP, got %q (found=%v)", target, found)
 	}
 	s.Mode = "gfw"
 	if target, found := udpRule(s); found {
 		t.Fatalf("gfw must not inject a UDP block rule, got %q", target)
+	}
+}
+
+func TestBlockRulesUseRejectActionAndNoBlockOutbound(t *testing.T) {
+	adBlock := true
+	macFile := filepath.Join(t.TempDir(), "mac-acl.tsv")
+	t.Setenv("ARMWALL_MAC_ACL_FILE", macFile)
+	s := Store{
+		Mode:           "bypass_cn",
+		SelectedNode:   "n1",
+		AdBlockEnabled: &adBlock,
+		Nodes: []Node{
+			{ID: "n1", Name: "naive", Type: "naive", Server: "naive.example", Port: 443, Username: "user", Password: "secret", Enabled: true},
+		},
+		ACLRules: []ACLRule{
+			{ID: "a1", Name: "cidr-block", Enabled: true, SourceCIDRs: []string{"192.168.10.50/32"}, Outbound: "block"},
+			{ID: "a2", Name: "mac-block", Enabled: true, SourceMACs: []string{"00:11:22:33:44:55"}, Outbound: "block"},
+		},
+	}
+	cfg := config(s)
+	outbounds := cfg["outbounds"].([]any)
+	for _, raw := range outbounds {
+		out := raw.(map[string]any)
+		if out["type"] == "block" || out["tag"] == "block" {
+			t.Fatalf("unexpected legacy block outbound: %+v", out)
+		}
+	}
+	route := cfg["route"].(map[string]any)
+	rules := route["rules"].([]any)
+	var sawAds, sawCIDR, sawMAC, sawUDP bool
+	for _, raw := range rules {
+		rule := raw.(map[string]any)
+		if out, _ := rule["outbound"].(string); out == "block" {
+			t.Fatalf("rule still targets legacy block outbound: %+v", rule)
+		}
+		if rs, ok := rule["rule_set"].([]string); ok && len(rs) == 1 && rs[0] == "geosite-ads" {
+			sawAds = true
+			if rule["action"] != "reject" {
+				t.Fatalf("geosite-ads must use action=reject: %+v", rule)
+			}
+		}
+		if cidrs, ok := rule["source_ip_cidr"].([]string); ok && len(cidrs) == 1 && cidrs[0] == "192.168.10.50/32" {
+			sawCIDR = true
+			if rule["action"] != "reject" {
+				t.Fatalf("CIDR block ACL must use action=reject: %+v", rule)
+			}
+		}
+		if inbounds, ok := rule["inbound"].([]string); ok && len(inbounds) == 1 && strings.HasPrefix(inbounds[0], "acl-mac-") {
+			sawMAC = true
+			if rule["action"] != "reject" {
+				t.Fatalf("MAC block ACL must use action=reject: %+v", rule)
+			}
+		}
+		if rule["network"] == "udp" {
+			sawUDP = true
+			if rule["action"] != "reject" {
+				t.Fatalf("naive UDP fallback must use action=reject: %+v", rule)
+			}
+		}
+	}
+	if !sawAds || !sawCIDR || !sawMAC || !sawUDP {
+		t.Fatalf("missing expected reject rules: ads=%v cidr=%v mac=%v udp=%v", sawAds, sawCIDR, sawMAC, sawUDP)
 	}
 }
 

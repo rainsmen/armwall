@@ -116,6 +116,7 @@ EOF
   rule_added=0
   main_suppress_added=0
   ts_suppress_added=0
+  route_added=0
   rollback_rules(){
     [ "$ts_suppress_added" -eq 0 ] || ip rule del fwmark "$MARK" table 52 suppress_prefixlength 0 2>/dev/null || true
     [ "$main_suppress_added" -eq 0 ] || ip rule del fwmark "$MARK" table main suppress_prefixlength 0 2>/dev/null || true
@@ -145,10 +146,28 @@ EOF
     fi
   fi
   if ! ip route show table 233 | grep -F "local default dev lo" >/dev/null 2>&1; then
-    if ! ip route add local 0.0.0.0/0 dev lo table 233; then
+    if ip route add local 0.0.0.0/0 dev lo table 233; then
+      route_added=1
+    else
       rollback_rules
       restore_network_table "$old_table" "$had_table"
       echo "armwall-gateway: failed to add policy route; previous network state restored" >&2
+      return 1
+    fi
+  fi
+  # Commit the persisted state atomically BEFORE reporting success; on failure
+  # undo only what this run added and restore the previous nftables table.
+  if [ "${1:-}" = "commit" ]; then
+    state_tmp=""
+    if ! { state_tmp=$(mktemp "$(dirname "$STATE_FILE")/.gateway.state.XXXXXX") &&
+      printf '%s\t%s\t%s\n' "$LAN_IF" "$WAN_IF" "$PORT" > "$state_tmp" &&
+      chmod 0600 "$state_tmp" &&
+      mv -f "$state_tmp" "$STATE_FILE"; }; then
+      [ -z "$state_tmp" ] || rm -f "$state_tmp"
+      rollback_rules
+      [ "$route_added" -eq 0 ] || ip route del local 0.0.0.0/0 dev lo table 233 2>/dev/null || true
+      restore_network_table "$old_table" "$had_table"
+      echo "armwall-gateway: cannot persist gateway state; previous network state restored" >&2
       return 1
     fi
   fi
@@ -171,16 +190,10 @@ enable_gateway(){
   fi
   previous_forward=$(sysctl -n net.ipv4.ip_forward)
   sysctl -q -w net.ipv4.ip_forward=1 || die "cannot enable IPv4 forwarding"
-  if ! apply_gateway; then
+  if ! apply_gateway commit; then
     sysctl -q -w net.ipv4.ip_forward="$previous_forward" 2>/dev/null || true
     exit 1
   fi
-  if ! printf '%s\t%s\t%s\n' "$LAN_IF" "$WAN_IF" "$PORT" > "$STATE_FILE"; then
-    nft delete table inet "$TABLE" 2>/dev/null || true
-    sysctl -q -w net.ipv4.ip_forward="$previous_forward" 2>/dev/null || true
-    die "cannot persist gateway state"
-  fi
-  chmod 0600 "$STATE_FILE"
 }
 restore(){
   load_state || { echo disabled; return 0; }

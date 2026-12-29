@@ -5,6 +5,7 @@ import (
 	"net"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -141,6 +142,25 @@ func TestEmbeddedWebAssets(t *testing.T) {
 		if err != nil || len(content) == 0 {
 			t.Fatalf("asset %s: size=%d err=%v", name, len(content), err)
 		}
+	}
+}
+
+func TestEmbeddedIndexHTMLHasUniqueIDs(t *testing.T) {
+	content, err := webFiles.ReadFile("web/index.html")
+	if err != nil {
+		t.Fatalf("read web/index.html: %v", err)
+	}
+	re := regexp.MustCompile(`\bid="([^"]+)"`)
+	seen := make(map[string]int)
+	for _, match := range re.FindAllSubmatch(content, -1) {
+		id := string(match[1])
+		seen[id]++
+		if seen[id] > 1 {
+			t.Fatalf("duplicate DOM id %q in web/index.html", id)
+		}
+	}
+	if len(seen) == 0 {
+		t.Fatal("expected DOM ids in web/index.html")
 	}
 }
 

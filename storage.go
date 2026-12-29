@@ -223,6 +223,7 @@ func loadDB() (Store, error) {
 			return s, err
 		}
 		if err := json.Unmarshal([]byte(payload), &n); err != nil {
+			ns.Close()
 			log.Printf("corrupted node payload refused (id=%s): %v", n.ID, err)
 			return s, fmt.Errorf("corrupted node payload %s: %w", n.ID, err)
 		}
@@ -241,6 +242,15 @@ func loadDB() (Store, error) {
 }
 
 func saveDB(s Store) error {
+	return saveDBPtr(&s)
+}
+
+// saveDBPtr writes the store and advances the persisted revision strictly
+// monotonically from the revision already in the database (never from the
+// possibly stale/imported s.Revision). On success s.Revision holds the value
+// that was stored.
+func saveDBPtr(sp *Store) error {
+	s := *sp
 	db, err := openDB()
 	if err != nil {
 		return err
@@ -250,9 +260,6 @@ func saveDB(s Store) error {
 		return err
 	}
 	defer tx.Rollback()
-	if _, err = tx.Exec("DELETE FROM settings"); err != nil {
-		return err
-	}
 	backups, _ := json.Marshal(s.RuleBackups)
 	ruleSettings, _ := json.Marshal(s.RuleSettings)
 	groups, _ := json.Marshal(s.StrategyGroups)
@@ -260,7 +267,15 @@ func saveDB(s Store) error {
 	dnsSettings, _ := json.Marshal(s.DNS)
 	forceProxyDomains, _ := json.Marshal(s.ForceProxyDomains)
 	failoverSettings, _ := json.Marshal(s.Failover)
-	s.Revision++
+	var currentRev int64
+	var revText string
+	if qErr := tx.QueryRow("SELECT value FROM settings WHERE key = 'revision'").Scan(&revText); qErr == nil {
+		currentRev, _ = strconv.ParseInt(revText, 10, 64)
+	}
+	s.Revision = currentRev + 1
+	if _, err = tx.Exec("DELETE FROM settings"); err != nil {
+		return err
+	}
 	settings := map[string]string{"revision": strconv.FormatInt(s.Revision, 10), "schema_version": strconv.Itoa(s.SchemaVersion), "mode": s.Mode, "proxy_port": strconv.Itoa(s.ProxyPort), "selected_node": s.SelectedNode, "prefer_external_naive": strconv.FormatBool(s.PreferExternalNaive), "update_hours": strconv.Itoa(s.UpdateHours), "log_level": s.LogLevel, "rule_update_hours": strconv.Itoa(s.RuleUpdateHours), "rule_backups": string(backups), "rule_settings": string(ruleSettings), "strategy_groups": string(groups), "tcp_outbound": s.TCPOutbound, "udp_outbound": s.UDPOutbound, "acl_rules": string(aclRules), "dns": string(dnsSettings), "ad_block_enabled": strconv.FormatBool(boolValue(s.AdBlockEnabled, true)), "force_proxy_domains": string(forceProxyDomains), "failover": string(failoverSettings)}
 	for k, v := range settings {
 		if _, err = tx.Exec("INSERT INTO settings(key,value) VALUES(?,?)", k, v); err != nil {
@@ -295,5 +310,9 @@ func saveDB(s Store) error {
 			return err
 		}
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return err
+	}
+	sp.Revision = s.Revision
+	return nil
 }

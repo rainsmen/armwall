@@ -240,6 +240,10 @@ func apiNodeDelete(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, fmt.Sprintf("cannot delete node: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
 		return
 	}
+	if err := manualMutationConflict(s); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
+		return
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -324,6 +328,12 @@ func apiNodeUpdate(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, err.Error(), 400)
 		return
 	}
+	if previous.Enabled && !n.Enabled {
+		if err := manualMutationConflict(updated); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
+	}
 	s.Nodes[index] = n
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
@@ -398,6 +408,10 @@ func apiNodeToggle(w http.ResponseWriter, r *http.Request, s Store) {
 			http.Error(w, fmt.Sprintf("cannot disable node: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
 			return
 		}
+		if err := manualMutationConflict(s); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
+			return
+		}
 	} else {
 		for _, node := range s.Nodes {
 			if node.ID == v.ID {
@@ -407,6 +421,10 @@ func apiNodeToggle(w http.ResponseWriter, r *http.Request, s Store) {
 				}
 				break
 			}
+		}
+		if err := validateAllNodeDetours(s); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
 		}
 	}
 	if err := persistStore(s, true); err != nil {
@@ -447,6 +465,10 @@ func apiNodeBatchToggle(w http.ResponseWriter, r *http.Request, s Store) {
 	if !v.Enabled {
 		if deps := detourDependents(s, ids); len(deps) > 0 {
 			http.Error(w, fmt.Sprintf("cannot disable nodes: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
+			return
+		}
+		if err := manualMutationConflict(s); err != nil {
+			http.Error(w, err.Error(), http.StatusConflict)
 			return
 		}
 	} else {
@@ -490,6 +512,10 @@ func apiNodeBatchDelete(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	if deps := detourDependents(s, ids); len(deps) > 0 {
 		http.Error(w, fmt.Sprintf("cannot delete nodes: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
+		return
+	}
+	if err := manualMutationConflict(s); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	if err := persistStore(s, true); err != nil {

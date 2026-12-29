@@ -40,10 +40,14 @@ func apiState(w http.ResponseWriter, r *http.Request) {
 	}
 	json.NewEncoder(w).Encode(struct {
 		Store
-		SingBoxNativeNaive bool `json:"sing_box_native_naive"`
+		SingBoxNativeNaive bool   `json:"sing_box_native_naive"`
+		Version            string `json:"version"`
+		Arch               string `json:"arch"`
 	}{
 		Store:              s,
 		SingBoxNativeNaive: singBoxSupportsNativeNaiveFn(),
+		Version:            version,
+		Arch:               armwallReleaseArch(),
 	})
 }
 
@@ -285,6 +289,13 @@ func apiLogLevel(w http.ResponseWriter, r *http.Request, s Store) {
 	json.NewEncoder(w).Encode(s)
 }
 
+// configRestoreResponse is the committed store plus any degradations applied
+// while importing/restoring an archive.
+type configRestoreResponse struct {
+	Store
+	Warnings []string `json:"warnings,omitempty"`
+}
+
 func apiConfigImport(w http.ResponseWriter, r *http.Request, s Store) {
 	if r.Method != http.MethodPost {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
@@ -295,7 +306,7 @@ func apiConfigImport(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
-	imported, err := parseConfigArchive(data)
+	imported, warnings, err := parseConfigArchiveWithWarnings(data)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -308,7 +319,7 @@ func apiConfigImport(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	json.NewEncoder(w).Encode(imported)
+	json.NewEncoder(w).Encode(configRestoreResponse{Store: committedStore(imported), Warnings: warnings})
 }
 
 func apiBackupsCreate(w http.ResponseWriter, r *http.Request, s Store) {
@@ -344,7 +355,7 @@ func apiBackupsRestore(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "backup not found", http.StatusNotFound)
 		return
 	}
-	restored, err := parseConfigArchive(data)
+	restored, warnings, err := parseConfigArchiveWithWarnings(data)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
@@ -357,7 +368,7 @@ func apiBackupsRestore(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
-	json.NewEncoder(w).Encode(restored)
+	json.NewEncoder(w).Encode(configRestoreResponse{Store: committedStore(restored), Warnings: warnings})
 }
 
 func apiBackupsDelete(w http.ResponseWriter, r *http.Request, s Store) {

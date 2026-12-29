@@ -220,6 +220,9 @@ func validateNodeDetour(n Node, s Store) error {
 			return err
 		}
 		if group, ok := groups[tag]; ok {
+			if group.Disabled {
+				return fmt.Errorf("detour strategy %q is disabled", group.Name)
+			}
 			enabledMembers := 0
 			onStack[tag] = true
 			defer delete(onStack, tag)
@@ -247,7 +250,7 @@ func validateNodeDetour(n Node, s Store) error {
 		return err
 	}
 	needsUDP := n.Type == "hysteria2" || n.Type == "tuic" || (n.Type == "naive" && n.Transport == "quic")
-	if needsUDP && udpOutboundCannotRelay(temp, detour) {
+	if needsUDP && udpOutboundAnyCannotRelay(temp, detour) {
 		return fmt.Errorf("upstream detour cannot relay UDP for %s node", n.Type)
 	}
 	return nil
@@ -347,14 +350,19 @@ func validateStrategyGroup(group *StrategyGroup, s Store) error {
 		}
 	}
 	group.NodeIDs = members
-	if len(group.NodeIDs) == 0 {
-		return fmt.Errorf("strategy requires at least one node")
-	}
-	if group.Type != "selector" && len(group.NodeIDs) < 2 {
-		return fmt.Errorf("automatic strategy requires at least two nodes")
+	if !group.Disabled {
+		if len(group.NodeIDs) == 0 {
+			return fmt.Errorf("strategy requires at least one node")
+		}
+		if group.Type != "selector" && len(group.NodeIDs) < 2 {
+			return fmt.Errorf("automatic strategy requires at least two nodes")
+		}
 	}
 	if !seen[group.Selected] {
-		group.Selected = group.NodeIDs[0]
+		group.Selected = ""
+		if len(group.NodeIDs) > 0 {
+			group.Selected = group.NodeIDs[0]
+		}
 	}
 	if group.TestURL == "" {
 		group.TestURL = "https://www.gstatic.com/generate_204"
@@ -382,7 +390,9 @@ func validOutboundTags(s Store) map[string]bool {
 		valid[node.ID] = true
 	}
 	for _, group := range s.StrategyGroups {
-		valid[group.ID] = true
+		if !group.Disabled {
+			valid[group.ID] = true
+		}
 	}
 	return valid
 }
@@ -473,7 +483,7 @@ func validateACLRule(rule *ACLRule, s Store) error {
 	if rule.Name == "" || (rule.Network != "" && rule.Network != "tcp" && rule.Network != "udp") {
 		return fmt.Errorf("ACL name and valid network are required")
 	}
-	if !validOutboundTags(s)[rule.Outbound] {
+	if rule.Enabled && !validOutboundTags(s)[rule.Outbound] {
 		return fmt.Errorf("ACL outbound does not exist")
 	}
 	cidrs := make([]string, 0, len(rule.SourceCIDRs))
@@ -668,6 +678,68 @@ func validateFailoverSettings(cfg *FailoverSettings, s Store) error {
 	cfg.BackupNodeIDs = cleaned
 	if cfg.Enabled && enabledBackups == 0 {
 		return fmt.Errorf("failover requires at least one enabled backup node")
+	}
+	if cfg.Enabled && countEffectiveFailoverBackups(*cfg, s) == 0 {
+		return fmt.Errorf("failover backup cannot be only the current primary node; choose another enabled node")
+	}
+	return nil
+}
+
+// countEffectiveFailoverBackups counts distinct enabled backup nodes other than
+// the node currently acting as primary: only those can ever join the chain.
+func countEffectiveFailoverBackups(cfg FailoverSettings, s Store) int {
+	primary := resolvePrimaryNode(s)
+	enabled := make(map[string]bool, len(s.Nodes))
+	for _, n := range s.Nodes {
+		if n.Enabled {
+			enabled[n.ID] = true
+		}
+	}
+	seen := map[string]bool{}
+	count := 0
+	for _, raw := range cfg.BackupNodeIDs {
+		id := strings.TrimSpace(raw)
+		if id == "" || seen[id] || id == primary || !enabled[id] {
+			continue
+		}
+		seen[id] = true
+		count++
+	}
+	return count
+}
+
+// manualMutationConflict reports whether a manual node/strategy mutation left
+// the (previously consistent) store with dependants that would silently stop
+// working, so the caller can refuse with 409 instead of degrading them.
+func manualMutationConflict(after Store) error {
+	if after.Failover.Enabled && countEffectiveFailoverBackups(after.Failover, after) == 0 {
+		return fmt.Errorf("would leave failover enabled without any usable backup node; update failover settings first")
+	}
+	existing := make(map[string]bool, len(after.Nodes))
+	for _, n := range after.Nodes {
+		existing[n.ID] = true
+	}
+	for _, group := range after.StrategyGroups {
+		if group.Disabled {
+			continue
+		}
+		members := 0
+		seen := map[string]bool{}
+		for _, id := range group.NodeIDs {
+			if existing[id] && !seen[id] {
+				seen[id] = true
+				members++
+			}
+		}
+		if members == 0 || (group.Type != "selector" && members < 2) {
+			return fmt.Errorf("would leave strategy %q with too few nodes; edit or delete the strategy first", group.Name)
+		}
+	}
+	valid := validOutboundTags(after)
+	for _, rule := range after.ACLRules {
+		if rule.Enabled && !valid[rule.Outbound] {
+			return fmt.Errorf("would break enabled ACL rule %q (outbound removed); edit or disable the rule first", rule.Name)
+		}
 	}
 	return nil
 }

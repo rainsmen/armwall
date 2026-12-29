@@ -332,6 +332,66 @@ func failoverChain(s Store) []string {
 // udpOutboundCannotRelay reports whether an outbound (or any hop in its detour
 // chain) can never carry UDP datagrams: naive, HTTP (1.14), SSH, and UDP-disabled
 // SOCKS5 outbounds cannot relay UDP, so QUIC is blocked to fail fast.
+// udpOutboundAnyCannotRelay is the strict variant used for chained-node
+// validation: a strategy group can switch members at runtime, so EVERY enabled
+// member must relay UDP. Groups without enabled members also fail.
+func udpOutboundAnyCannotRelay(s Store, tag string) bool {
+	return udpOutboundAnyCannotRelayVisited(s, tag, map[string]bool{})
+}
+
+func udpOutboundAnyCannotRelayVisited(s Store, tag string, visited map[string]bool) bool {
+	if tag == "" || tag == "direct" || tag == "block" || visited[tag] {
+		return false
+	}
+	visited[tag] = true
+	defer delete(visited, tag)
+	if tag == failoverOutboundTag {
+		for _, id := range failoverChain(s) {
+			if udpOutboundAnyCannotRelayVisited(s, id, visited) {
+				return true
+			}
+		}
+		return false
+	}
+	for _, n := range s.Nodes {
+		if n.ID != tag {
+			continue
+		}
+		if !n.Enabled {
+			return false
+		}
+		if nodeCannotRelayUDPSelf(n) {
+			return true
+		}
+		if detour := strings.TrimSpace(n.Detour); detour != "" {
+			return udpOutboundAnyCannotRelayVisited(s, detour, visited)
+		}
+		return false
+	}
+	for _, group := range s.StrategyGroups {
+		if group.ID != tag {
+			continue
+		}
+		if group.Disabled {
+			return true
+		}
+		enabledCount := 0
+		for _, id := range group.NodeIDs {
+			for _, n := range s.Nodes {
+				if n.ID == id && n.Enabled {
+					enabledCount++
+					if udpOutboundAnyCannotRelayVisited(s, id, visited) {
+						return true
+					}
+					break
+				}
+			}
+		}
+		return enabledCount == 0
+	}
+	return false
+}
+
 func udpOutboundCannotRelay(s Store, tag string) bool {
 	return udpOutboundCannotRelayVisited(s, tag, map[string]bool{})
 }
@@ -371,7 +431,7 @@ func udpOutboundCannotRelayVisited(s Store, tag string, visited map[string]bool)
 		return false
 	}
 	for _, group := range s.StrategyGroups {
-		if group.ID != tag {
+		if group.ID != tag || group.Disabled {
 			continue
 		}
 		enabledCount := 0
@@ -429,7 +489,7 @@ func resolveOutbounds(s Store) (tcpOutbound, udpOutbound string) {
 		valid[failoverOutboundTag] = true
 	}
 	for _, group := range s.StrategyGroups {
-		if group.ID == "" || group.Name == "" || (group.Type != "selector" && group.Type != "urltest") {
+		if group.Disabled || group.ID == "" || group.Name == "" || (group.Type != "selector" && group.Type != "urltest") {
 			continue
 		}
 		for _, id := range group.NodeIDs {
@@ -754,9 +814,17 @@ func buildNodeOutbound(n Node, naivePort int, nativeNaive bool) map[string]any {
 	return o
 }
 
+func applyRuleTarget(rule map[string]any, target string) {
+	if target == "block" {
+		rule["action"] = "reject"
+		return
+	}
+	rule["outbound"] = target
+}
+
 func config(s Store) map[string]any {
 	nativeNaive := useNativeNaiveOutbound(s)
-	outs := []any{map[string]any{"type": "direct", "tag": "direct", "domain_resolver": "direct-dns"}, map[string]any{"type": "block", "tag": "block"}}
+	outs := []any{map[string]any{"type": "direct", "tag": "direct", "domain_resolver": "direct-dns"}}
 	naiveList := naiveBindings(s)
 	naivePorts := map[string]int{}
 	for _, binding := range naiveList {
@@ -774,7 +842,7 @@ func config(s Store) map[string]any {
 		outs = append(outs, buildNodeOutbound(n, naivePorts[n.ID], nativeNaive))
 	}
 	for _, group := range s.StrategyGroups {
-		if group.ID == "" || group.Name == "" {
+		if group.Disabled || group.ID == "" || group.Name == "" {
 			continue
 		}
 		members := make([]string, 0, len(group.NodeIDs))
@@ -855,8 +923,8 @@ func config(s Store) map[string]any {
 			continue
 		}
 		if len(acl.SourceCIDRs) > 0 {
-			rule := map[string]any{"outbound": acl.Outbound}
-			rule["source_ip_cidr"] = acl.SourceCIDRs
+			rule := map[string]any{"source_ip_cidr": acl.SourceCIDRs}
+			applyRuleTarget(rule, acl.Outbound)
 			if acl.Network != "" {
 				rule["network"] = []string{acl.Network}
 			}
@@ -874,7 +942,9 @@ func config(s Store) map[string]any {
 	}
 	macBindings := macACLBindings(s)
 	for _, binding := range macBindings {
-		rules = append(rules, map[string]any{"inbound": []string{binding.Tag}, "outbound": binding.Outbound})
+		rule := map[string]any{"inbound": []string{binding.Tag}}
+		applyRuleTarget(rule, binding.Outbound)
+		rules = append(rules, rule)
 	}
 	rules = append(rules, map[string]any{"ip_is_private": true, "outbound": "direct"})
 	nodeDomains, nodeCIDRs := proxyNodeBypassTargets(s)
@@ -894,7 +964,7 @@ func config(s Store) map[string]any {
 		ruleSets = append(ruleSets, ruleSet(tag))
 	}
 	if boolValue(s.AdBlockEnabled, true) {
-		rules = append(rules, map[string]any{"rule_set": []string{"geosite-ads"}, "outbound": "block"})
+		rules = append(rules, map[string]any{"rule_set": []string{"geosite-ads"}, "action": "reject"})
 		addRuleSet("geosite-ads")
 	}
 	// Forced-proxy domains are matched against the sniffed SNI and therefore
@@ -923,7 +993,9 @@ func config(s Store) map[string]any {
 		rules = append(rules, map[string]any{"rule_set": []string{"geoip-cn"}, "outbound": "direct"})
 		addRuleSet("geoip-cn")
 		if udpTarget != tcpOutbound {
-			rules = append(rules, map[string]any{"network": "udp", "outbound": udpTarget})
+			rule := map[string]any{"network": "udp"}
+			applyRuleTarget(rule, udpTarget)
+			rules = append(rules, rule)
 		}
 	case "gfw":
 		if udpOutbound != tcpOutbound {
@@ -935,7 +1007,9 @@ func config(s Store) map[string]any {
 		final = "direct"
 	default:
 		if udpTarget != tcpOutbound {
-			rules = append(rules, map[string]any{"network": "udp", "outbound": udpTarget})
+			rule := map[string]any{"network": "udp"}
+			applyRuleTarget(rule, udpTarget)
+			rules = append(rules, rule)
 		}
 	}
 	if s.Mode != "gfw" {

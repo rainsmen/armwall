@@ -36,7 +36,7 @@ func TestParseSubscriptionProtocols(t *testing.T) {
 		t.Fatalf("unexpected NaiveProxy node: %+v", nodes[3])
 	}
 	generated := config(Store{Mode: "global", SelectedNode: nodes[1].ID, Nodes: nodes})
-	hysteria := generated["outbounds"].([]any)[3].(map[string]any)
+	hysteria := generated["outbounds"].([]any)[2].(map[string]any)
 	obfs := hysteria["obfs"].(map[string]any)
 	if obfs["type"] != "salamander" || obfs["password"] != "mask" {
 		t.Fatalf("unexpected Hysteria2 outbound: %+v", hysteria)
@@ -62,7 +62,7 @@ func TestParseShadowsocksAndVMessShareLinks(t *testing.T) {
 	}
 	generated := config(Store{Mode: "global", SelectedNode: vmess.ID, Nodes: nodes})
 	outbounds := generated["outbounds"].([]any)
-	if outbounds[2].(map[string]any)["plugin"] != "v2ray-plugin" || outbounds[3].(map[string]any)["security"] != "auto" {
+	if outbounds[1].(map[string]any)["plugin"] != "v2ray-plugin" || outbounds[2].(map[string]any)["security"] != "auto" {
 		t.Fatalf("protocol fields were not mapped to sing-box: %+v", outbounds)
 	}
 }

@@ -73,6 +73,7 @@ func apiStrategy(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "reserved strategy id", 400)
 		return
 	}
+	group.Disabled = false
 	if err := validateStrategyGroup(&group, s); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
@@ -128,6 +129,10 @@ func apiStrategyDelete(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	if deps := detourDependents(s, map[string]bool{v.ID: true}); len(deps) > 0 {
 		http.Error(w, fmt.Sprintf("cannot delete strategy: used as detour by %s", strings.Join(deps, ", ")), http.StatusConflict)
+		return
+	}
+	if err := manualMutationConflict(s); err != nil {
+		http.Error(w, err.Error(), http.StatusConflict)
 		return
 	}
 	if err := persistStore(s, true); err != nil {

@@ -30,6 +30,7 @@ function renderState() {
   $("proxyEndpoint").textContent =
     `mixed SOCKS5 / HTTP · ${appState.proxy_port || 11080}`;
   $("logLevel").value = appState.log_level || "info";
+  renderArmwallVersion();
   renderNaiveEngineSetting();
   renderNodeSelector();
   renderFailover();
@@ -37,6 +38,14 @@ function renderState() {
   renderNodes();
   renderSubscriptions();
   renderRouting();
+}
+
+function renderArmwallVersion() {
+  const badge = $("armwallVersionBadge");
+  if (!badge) return;
+  const ver = appState.version || "-";
+  const arch = appState.arch ? ` · ${appState.arch}` : "";
+  badge.textContent = `当前 ${ver}${arch}`;
 }
 
 function renderNaiveEngineSetting() {
@@ -182,6 +191,10 @@ function renderNodes() {
   ]);
   const sorted = Boolean(nodeSortMode);
   const moveTitle = sorted ? ' title="按延迟显示时不能调整顺序，请先恢复保存的顺序"' : "";
+  const failoverBackupOrder = new Map(
+    (appState.failover?.backup_node_ids || []).map((id, index) => [id, index + 1]),
+  );
+  const failoverEnabled = Boolean(appState.failover?.enabled);
   $("nodesTable").innerHTML = nodes
     .map((node) => {
       const source = subs.get(node.subscription_id);
@@ -198,6 +211,7 @@ function renderNodes() {
           delay = `<span class="pill ${color}">${methodLabel}${measured}ms</span>`;
         }
       }
+      const backupRank = failoverBackupOrder.get(node.id) || 0;
       const failoverActiveBackup =
         failoverRuntime?.managing &&
         failoverRuntime.active_node_id &&
@@ -207,8 +221,15 @@ function renderNodes() {
         node.id === appState.selected_node
           ? '<span class="pill green">当前</span>'
           : failoverActiveBackup
-            ? '<span class="pill yellow">当前(备用)</span>'
+            ? `<span class="pill yellow">${backupRank > 0 ? `当前(备用 ${backupRank})` : "当前(备用)"}</span>`
             : "";
+      const backupTitle = failoverEnabled
+        ? `故障转移第 ${backupRank} 顺位备用节点`
+        : `故障转移第 ${backupRank} 顺位备用节点（故障转移未启用）`;
+      const backupBadge =
+        backupRank > 0 && !failoverActiveBackup
+          ? `<span class="pill blue" title="${backupTitle}">备用 ${backupRank}</span>`
+          : "";
       const detourBadge = node.detour
         ? `<span class="pill">链式 → ${escapeHTML(outboundNames.get(node.detour) || node.detour)}</span>`
         : "";
@@ -227,7 +248,7 @@ function renderNodes() {
       return `<tr data-node-id="${escapeHTML(node.id)}">
       <td class="drag-col col-drag">${handle}</td>
       <td class="col-check"><input class="node-check" type="checkbox" value="${escapeHTML(node.id)}"${checked} aria-label="选择 ${escapeHTML(node.name || "节点")}"></td>
-      <td class="col-name" title="ID: ${escapeHTML(node.id)}"><div class="node-title">${escapeHTML(node.name || "未命名")} ${selected} ${detourBadge}</div><div class="node-meta-sub">${escapeHTML(metaSub)}</div></td>
+      <td class="col-name" title="ID: ${escapeHTML(node.id)}"><div class="node-title">${escapeHTML(node.name || "未命名")} ${selected} ${backupBadge} ${detourBadge}</div><div class="node-meta-sub">${escapeHTML(metaSub)}</div></td>
       <td class="col-proto"><span class="pill">${escapeHTML(node.type || "-")}</span></td>
       <td class="col-group"><div>${escapeHTML(group)}</div><div class="node-server">${escapeHTML(source?.name || "手动节点")}</div></td>
       <td class="col-server"><div>${escapeHTML(node.server || "-")}</div><div class="node-server">端口 ${escapeHTML(node.port || "-")}</div></td>
@@ -278,7 +299,7 @@ function outboundChoices({ block = false, allNodes = false } = {}) {
   const options = [["direct", "直连"]];
   if (block) options.push(["block", "阻止"]);
   for (const group of appState.strategy_groups || [])
-    options.push([group.id, `策略：${group.name}`]);
+    if (!group.disabled) options.push([group.id, `策略：${group.name}`]);
   for (const node of appState.nodes.filter((item) => allNodes || item.enabled))
     options.push([node.id, `节点：${node.name || "未命名"}`]);
   return options;
@@ -341,9 +362,11 @@ function renderStrategies() {
           const currentName = names.get(current) || current || "-";
           const delay =
             Number(runtime?.delay_ms) > 0 ? ` · ${runtime.delay_ms}ms` : "";
-          const status = runtime?.available
-            ? `当前：${currentName}${delay}`
-            : "运行状态不可用";
+          const status = group.disabled
+            ? "已停用（成员不足，请编辑后重新保存）"
+            : runtime?.available
+              ? `当前：${currentName}${delay}`
+              : "运行状态不可用";
           const selector =
             group.type === "selector"
               ? `<select class="strategy-runtime-select">${(group.node_ids || []).map((id) => `<option value="${escapeHTML(id)}" ${id === selected ? "selected" : ""}>${escapeHTML(names.get(id) || id)}</option>`).join("")}</select>`
@@ -482,7 +505,7 @@ function initFailoverBackupPicker() {
     triggerEl: $("failoverBackupTrigger"),
     menuEl: $("failoverBackupMenu"),
     searchEl: $("failoverBackupSearch"),
-    listEl: $("failoverBackupList"),
+    listEl: $("failoverBackupPickerList"),
     emptyEl: $("failoverBackupEmpty"),
     valueInputEl: $("failoverBackupAdd"),
     placeholder: "无更多可选节点",
@@ -494,7 +517,9 @@ function initFailoverBackupPicker() {
 function renderFailoverBackupList() {
   const enabledNodes = (appState.nodes || []).filter((n) => n.enabled);
   const chosen = new Set(failoverDraftBackups);
-  const candidates = enabledNodes.filter((n) => !chosen.has(n.id));
+  const candidates = enabledNodes.filter(
+    (n) => !chosen.has(n.id) && n.id !== appState.selected_node,
+  );
   const opts = candidates.map((node) => ({
     value: node.id,
     label: `${node.name || "未命名"} [${node.type}]`,
@@ -521,14 +546,14 @@ function renderFailoverBackupList() {
       const node = byID.get(id);
       const name = node ? node.name || "未命名" : id;
       const meta = node
-        ? `${node.type}${node.enabled ? "" : " · 已停用"}`
+        ? `${node.type}${node.enabled ? "" : " · 已停用"}${id === appState.selected_node ? " · 当前主节点（不会作为备用生效）" : ""}`
         : "节点不存在";
       const upDisabled = index === 0 ? " disabled" : "";
       const downDisabled =
         index === failoverDraftBackups.length - 1 ? " disabled" : "";
       return `<div class="failover-backup-row" data-backup-index="${index}">
         <div class="failover-backup-info">
-          <span class="pill">备用 ${index + 1}</span>
+          <span class="pill blue">备用 ${index + 1}</span>
           <div>
             <div class="node-title">${escapeHTML(name)}</div>
             <div class="node-server">${escapeHTML(meta)}</div>
@@ -582,7 +607,7 @@ function renderFailoverStatus() {
     st.active_node_id &&
     st.primary_node_id &&
     st.active_node_id !== st.primary_node_id;
-  failbackBtn.hidden = !isFailedOver;
+  failbackBtn.hidden = !isFailedOver || st.state === "stopped";
 
   if (!st.managing) {
     summary.textContent = st.inactive_reason || "当前未接管默认出站";
@@ -615,14 +640,18 @@ function renderFailoverStatus() {
     }
     summary.textContent = parts.join(" · ");
 
-    if (isFailedOver) {
+    if (st.state === "stopped") {
       banner.hidden = false;
       banner.className = "failover-banner";
-      banner.innerHTML = `<span><strong>故障转移生效中：</strong>原主节点「${escapeHTML(nodeLabelByID(st.primary_node_id))}」不可用，当前实际流量已热切至备用节点「${escapeHTML(nodeLabelByID(st.active_node_id))}」${st.auto_failback ? "（持续探活原主节点中）" : "（已关闭自动回切）"}</span><button class="small-btn" type="button" data-action="failover-failback">立即切回主节点</button>`;
+      banner.innerHTML = `<span><strong>代理服务已停止：</strong>故障转移监控暂停，服务启动后将自动恢复探测。</span>`;
     } else if (st.state === "all_down") {
       banner.hidden = false;
       banner.className = "failover-banner danger";
       banner.innerHTML = `<span><strong>故障转移告警：</strong>主节点及全部备用节点探测失败，当前停留在「${escapeHTML(nodeLabelByID(st.active_node_id))}」等待网络恢复。</span>`;
+    } else if (isFailedOver) {
+      banner.hidden = false;
+      banner.className = "failover-banner";
+      banner.innerHTML = `<span><strong>故障转移生效中：</strong>原主节点「${escapeHTML(nodeLabelByID(st.primary_node_id))}」不可用，当前实际流量已热切至备用节点「${escapeHTML(nodeLabelByID(st.active_node_id))}」${st.auto_failback ? "（持续探活原主节点中）" : "（已关闭自动回切）"}</span><button class="small-btn" type="button" data-action="failover-failback">立即切回主节点</button>`;
     } else {
       banner.hidden = true;
       banner.innerHTML = "";

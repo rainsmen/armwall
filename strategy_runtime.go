@@ -75,7 +75,7 @@ func strategyRuntimeStatuses(s Store) []strategyRuntimeStatus {
 	}
 	for i, group := range s.StrategyGroups {
 		proxy, ok := response.Proxies[group.ID]
-		if !ok {
+		if !ok || group.Disabled {
 			continue
 		}
 		statuses[i].Available = true

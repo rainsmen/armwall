@@ -15,7 +15,7 @@
         } catch (e) {}
       })();
     </script>
-    <link rel="stylesheet" href="/static/styles.css?v=20261212-5" />
+    <link rel="stylesheet" href="/static/styles.css?v=20261229-1" />
   </head>
   <body>
     <header class="topbar">
@@ -271,7 +271,7 @@
                             autocomplete="off"
                           />
                         </div>
-                        <div id="failoverBackupList" class="picker-list" role="listbox"></div>
+                        <div id="failoverBackupPickerList" class="picker-list" role="listbox"></div>
                         <div id="failoverBackupEmpty" class="picker-empty" hidden>暂无可添加节点</div>
                       </div>
                     </div>
@@ -1093,10 +1093,50 @@
           <div class="page-head">
             <div>
               <h1>系统管理</h1>
-              <p class="subhead">配置迁移与恢复</p>
+              <p class="subhead">版本更新、配置迁移与恢复</p>
             </div>
           </div>
           <article class="panel active-panel">
+            <div class="panel-head">
+              <div>
+                <h2>
+                  软件更新
+                  <span id="armwallVersionBadge" class="pill">-</span>
+                </h2>
+                <p class="muted">
+                  检查 GitHub 发布页最新版本并支持在线更新 ArmWall 主程序与配套脚本
+                </p>
+              </div>
+              <div class="toolbar">
+                <button
+                  id="checkArmwallUpdateBtn"
+                  class="btn secondary"
+                  type="button"
+                  data-action="check-armwall-update"
+                >
+                  检查更新</button
+                ><button
+                  id="applyArmwallUpdateBtn"
+                  class="btn primary"
+                  type="button"
+                  data-action="apply-armwall-update"
+                  disabled
+                >
+                  在线更新
+                </button>
+              </div>
+            </div>
+            <div class="update-options">
+              <label class="check-label compact-check">
+                <input id="updateIncludePrerelease" type="checkbox" />
+                启用 Beta / Pre-release 预发布版本检查与更新
+              </label>
+            </div>
+            <div id="armwallUpdateResult" class="update-result">
+              <p class="hint">点击「检查更新」查询 GitHub 最新发布版本。</p>
+            </div>
+          </article>
+          <article class="panel">
             <div class="panel-head">
               <div><h2>配置文件</h2></div>
               <div class="toolbar">
@@ -1139,9 +1179,12 @@
           <article class="panel">
             <div class="panel-head">
               <div><h2>管理 Token</h2></div>
+              <button class="btn primary" type="submit" form="tokenForm">
+                修改 Token
+              </button>
             </div>
             <form id="tokenForm" autocomplete="off">
-              <div class="form-grid">
+              <div class="form-grid token-grid">
                 <label
                   >当前 Token<input
                     id="tokenCurrent"
@@ -1170,9 +1213,6 @@
                 至少 8 位，可用字母、数字和 -_.~@%+=:,!^*()[]{}/?。修改立即生效并写入
                 /etc/armwall/armwall.env，无需重启；其他已打开的页面需要重新输入。
               </p>
-              <div class="form-actions">
-                <button class="btn primary" type="submit">修改 Token</button>
-              </div>
             </form>
           </article>
           <article class="panel">
@@ -1224,6 +1264,9 @@
               <label class="check-label compact-check">
                 <input id="logAutoScroll" type="checkbox" checked />自动滚到底部
               </label>
+              <label class="check-label compact-check">
+                <input id="logRawFormat" type="checkbox" />显示原始日志
+              </label>
               <button class="btn secondary small" type="button" data-action="copy-logs">复制日志</button>
             </div>
             <pre id="logOut">点击刷新查看日志。</pre>
@@ -1237,13 +1280,13 @@
       <div id="appModal" class="modal" role="dialog" aria-modal="true" aria-labelledby="appModalTitle"></div>
     </div>
     <div id="toast" class="toast" role="status" aria-live="polite"></div>
-    <script src="/static/js/core.js?v=20261212-5" defer></script>
-    <script src="/static/js/ui.js?v=20261212-5" defer></script>
-    <script src="/static/js/render.js?v=20261212-5" defer></script>
-    <script src="/static/js/editors.js?v=20261212-5" defer></script>
-    <script src="/static/js/operations.js?v=20261212-5" defer></script>
-    <script src="/static/js/drag.js?v=20261212-5" defer></script>
-    <script src="/static/js/actions.js?v=20261212-5" defer></script>
-    <script src="/static/js/main.js?v=20261212-5" defer></script>
+    <script src="/static/js/core.js?v=20261229-1" defer></script>
+    <script src="/static/js/ui.js?v=20261229-1" defer></script>
+    <script src="/static/js/render.js?v=20261229-1" defer></script>
+    <script src="/static/js/editors.js?v=20261229-1" defer></script>
+    <script src="/static/js/operations.js?v=20261229-1" defer></script>
+    <script src="/static/js/drag.js?v=20261229-1" defer></script>
+    <script src="/static/js/actions.js?v=20261229-1" defer></script>
+    <script src="/static/js/main.js?v=20261229-1" defer></script>
   </body>
 </html>

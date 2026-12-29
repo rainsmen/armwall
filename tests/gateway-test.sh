@@ -33,7 +33,12 @@ case "$1" in
 esac
 exit 0
 EOF
-chmod +x "$TMP/bin/ip" "$TMP/bin/nft" "$TMP/bin/sysctl"
+cat > "$TMP/bin/mv" <<'MVEOF'
+#!/bin/sh
+case "$*" in *gateway.state*) [ "${FAIL_STATE:-0}" = 0 ] || exit 1;; esac
+exec /bin/mv "$@"
+MVEOF
+chmod +x "$TMP/bin/mv" "$TMP/bin/ip" "$TMP/bin/nft" "$TMP/bin/sysctl"
 export PATH="$TMP/bin:$PATH" TEST_LOG="$TMP/log" NFT_LOG="$TMP/nft-rules"
 export ARMWALL_LAN_IF=lan0 ARMWALL_WAN_IF=wan0 ARMWALL_GATEWAY_STATE="$TMP/state/gateway.state"
 export ARMWALL_MAC_ACL_FILE="$TMP/missing-acl"
@@ -51,6 +56,24 @@ grep -F 'ip rule del fwmark 0x2333 table 233' "$TEST_LOG" >/dev/null
 grep -F 'nft delete table inet armwall' "$TEST_LOG" >/dev/null
 grep -F 'sysctl -q -w net.ipv4.ip_forward=0' "$TEST_LOG" >/dev/null
 [ ! -e "$ARMWALL_GATEWAY_STATE" ] || { echo "failed enable persisted gateway state" >&2; exit 1; }
+
+# State persistence failure must roll the network back and never claim success.
+: > "$TEST_LOG"
+: > "$NFT_LOG"
+if FAIL_STATE=1 "$ROOT/gateway.sh" enable > "$TMP/enable.out" 2>&1; then
+  echo "gateway accepted a failed state commit" >&2
+  exit 1
+fi
+if grep -F 'enabled on' "$TMP/enable.out" >/dev/null; then
+  echo "gateway reported enabled despite a failed state commit" >&2
+  exit 1
+fi
+grep -F 'ip route del local 0.0.0.0/0 dev lo table 233' "$TEST_LOG" >/dev/null
+grep -F 'ip rule del fwmark 0x2333 table 233' "$TEST_LOG" >/dev/null
+grep -F 'nft delete table inet armwall' "$TEST_LOG" >/dev/null
+grep -F 'sysctl -q -w net.ipv4.ip_forward=0' "$TEST_LOG" >/dev/null
+[ ! -e "$ARMWALL_GATEWAY_STATE" ] || { echo "failed state commit left a state file" >&2; exit 1; }
+if ls "$TMP"/state/.gateway.state.* >/dev/null 2>&1; then echo "temp state file leaked" >&2; exit 1; fi
 
 : > "$TEST_LOG"
 : > "$NFT_LOG"

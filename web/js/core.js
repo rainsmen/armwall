@@ -198,14 +198,19 @@ function modeName(mode) {
   );
 }
 
+function pad2(n) {
+  return String(n).padStart(2, "0");
+}
+
+function formatLocalTimestamp(date) {
+  return `${date.getFullYear()}-${pad2(date.getMonth() + 1)}-${pad2(date.getDate())} ${pad2(date.getHours())}:${pad2(date.getMinutes())}:${pad2(date.getSeconds())}`;
+}
+
 function formatDate(value) {
   if (!value || String(value).startsWith("0001-")) return "从未更新";
   const date = new Date(value);
   if (Number.isNaN(date.getTime())) return "从未更新";
-  return new Intl.DateTimeFormat("zh-CN", {
-    dateStyle: "short",
-    timeStyle: "short",
-  }).format(date);
+  return formatLocalTimestamp(date);
 }
 
 function formatBytes(value) {

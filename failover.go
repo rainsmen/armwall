@@ -128,6 +128,14 @@ func (m *failoverManager) syncConfigState(s Store) (chain []string, active bool,
 	}
 	autoFailback := boolValue(cfg.AutoFailback, true)
 
+	m.mu.RLock()
+	prevState := m.st.State
+	m.mu.RUnlock()
+	proxyUp := true
+	if prevState == "disabled" || prevState == "inactive" || prevState == "" {
+		proxyUp = m.proxyRunningFn()
+	}
+
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	m.st.Enabled = cfg.Enabled
@@ -183,8 +191,14 @@ func (m *failoverManager) syncConfigState(s Store) (chain []string, active bool,
 		m.st.LastPrimaryDelayMS = 0
 		m.st.LastError = ""
 	}
-	if m.st.State == "disabled" || m.st.State == "inactive" || m.st.State == "stopped" || m.st.State == "" {
-		m.st.State = "healthy"
+	// "stopped" is only ever cleared by step() once the proxy runs again; a
+	// read-only status query must never turn it into "healthy".
+	if m.st.State == "disabled" || m.st.State == "inactive" || m.st.State == "" {
+		if proxyUp {
+			m.st.State = "healthy"
+		} else {
+			m.st.State = "stopped"
+		}
 	}
 
 	return chain, true, time.Duration(intervalSec) * time.Second

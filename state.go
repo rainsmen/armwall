@@ -214,6 +214,15 @@ func save(s Store) error {
 	return saveDB(s)
 }
 
+// committedStore returns the store as actually persisted (normalized, with the
+// authoritative revision). It falls back to the given value if reloading fails.
+func committedStore(fallback Store) Store {
+	if s, err := loadStore(); err == nil {
+		return s
+	}
+	return fallback
+}
+
 func persistStore(next Store, reload bool) error {
 	return persistStoreWithRuleChange(next, reload, false)
 }
@@ -234,6 +243,28 @@ func ruleSettingsFingerprint(settings map[string]RuleUpdateSetting) []byte {
 // reports that rule-set files were replaced on disk, which sing-box only picks
 // up after a restart.
 func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
+	return persistStoreWithRuleRollback(next, reload, rulesChanged, nil)
+}
+
+// persistStoreWithRuleRollback is persistStoreWithRuleChange plus a hook that
+// restores the replaced rule-set files. The hook runs (once) BEFORE any
+// rollback reload so the restarted sing-box loads the old rule files.
+func persistStoreWithRuleRollback(next Store, reload, rulesChanged bool, rollbackRules func() error) error {
+	rolled := false
+	var ruleRollbackErr error
+	doRollbackRules := func() {
+		if rolled || rollbackRules == nil {
+			return
+		}
+		rolled = true
+		ruleRollbackErr = rollbackRules()
+	}
+	wrap := func(err error) error {
+		if ruleRollbackErr != nil {
+			return fmt.Errorf("%w (restore rules failed: %v)", err, ruleRollbackErr)
+		}
+		return err
+	}
 	previous, err := loadStore()
 	if err != nil {
 		return err
@@ -249,7 +280,8 @@ func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
 	}
 	if err := validateRuntimePorts(next); err != nil {
 		setProxyPort(previousProxyPort)
-		return err
+		doRollbackRules()
+		return wrap(err)
 	}
 	prevSingBox, prevNaive := configFingerprint(previous), naiveConfigFingerprint(previous)
 	nextSingBox, nextNaive := configFingerprint(next), naiveConfigFingerprint(next)
@@ -268,10 +300,12 @@ func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
 
 	if err := writeConfig(next); err != nil {
 		setProxyPort(previousProxyPort)
-		return err
+		doRollbackRules()
+		return wrap(err)
 	}
 	if err := save(next); err != nil {
 		setProxyPort(previousProxyPort)
+		doRollbackRules()
 		if rErr := writeConfig(previous); rErr != nil {
 			return fmt.Errorf("save store: %w (restore config failed: %v)", err, rErr)
 		}
@@ -280,6 +314,7 @@ func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
 	if wasRunning && reload && configChanged {
 		if err := reloadProxyFn(singBoxChanged, naiveChanged); err != nil {
 			setProxyPort(previousProxyPort)
+			doRollbackRules()
 			var rErrs []string
 			if rErr := save(previous); rErr != nil {
 				rErrs = append(rErrs, "restore db: "+rErr.Error())
@@ -291,12 +326,13 @@ func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
 				rErrs = append(rErrs, "restart proxy: "+rErr.Error())
 			}
 			if len(rErrs) > 0 {
-				return fmt.Errorf("%w (rollback failed: %s)", err, strings.Join(rErrs, "; "))
+				return fmt.Errorf("%w (rollback failed: %s)", wrap(err), strings.Join(rErrs, "; "))
 			}
-			return err
+			return wrap(err)
 		}
 		if err := reloadGatewayFn(); err != nil {
 			setProxyPort(previousProxyPort)
+			doRollbackRules()
 			var rErrs []string
 			if rErr := save(previous); rErr != nil {
 				rErrs = append(rErrs, "restore db: "+rErr.Error())
@@ -311,9 +347,9 @@ func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
 				rErrs = append(rErrs, "reload gateway: "+rErr.Error())
 			}
 			if len(rErrs) > 0 {
-				return fmt.Errorf("%w (rollback failed: %s)", err, strings.Join(rErrs, "; "))
+				return fmt.Errorf("%w (rollback failed: %s)", wrap(err), strings.Join(rErrs, "; "))
 			}
-			return err
+			return wrap(err)
 		}
 	}
 	return nil

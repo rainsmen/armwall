@@ -93,6 +93,10 @@ func apiAclToggle(w http.ResponseWriter, r *http.Request, s Store) {
 	found := false
 	for i := range s.ACLRules {
 		if s.ACLRules[i].ID == v.ID {
+			if v.Enabled && !validOutboundTags(s)[s.ACLRules[i].Outbound] {
+				http.Error(w, "ACL outbound does not exist or is disabled", 400)
+				return
+			}
 			s.ACLRules[i].Enabled = v.Enabled
 			found = true
 			break
@@ -183,7 +187,9 @@ func apiRouting(w http.ResponseWriter, r *http.Request, s Store) {
 		valid[node.ID] = true
 	}
 	for _, group := range s.StrategyGroups {
-		valid[group.ID] = true
+		if !group.Disabled {
+			valid[group.ID] = true
+		}
 	}
 	if !valid[v.TCPOutbound] || !valid[v.UDPOutbound] {
 		http.Error(w, "unknown routing outbound", 400)

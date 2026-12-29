@@ -638,6 +638,8 @@ func summarizeProxyLog(data []byte) diagnosticsLog {
 				summary.ErrorCount++
 				recent = append(recent, trimLogPrefix(line))
 			}
+		case strings.Contains(line, "rejected") && strings.Contains(line, "packet connection"):
+			summary.UDPBlocked++
 		case strings.Contains(line, "inbound/mixed") && strings.Contains(line, "packet connection"):
 			summary.UDPSessions++
 		case strings.Contains(line, "inbound connection to "):

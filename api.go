@@ -35,6 +35,9 @@ var unlockedAPIRoutes = map[string]func(http.ResponseWriter, *http.Request){
 	"/api/config/export":           apiConfigExport,
 	"/api/backups":                 apiBackups,
 	"/api/backups/download":        apiBackupsDownload,
+	"/api/system/update/check":     apiSystemUpdateCheck,
+	"/api/system/update/apply":     apiSystemUpdateApply,
+	"/api/system/update/status":    apiSystemUpdateStatus,
 }
 
 // lockedAPIRoutes run with mu and the store file lock held, and receive the

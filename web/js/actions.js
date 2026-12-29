@@ -17,6 +17,8 @@ const unlockedActions = new Set([
   "node-more-menu",
   "copy-logs",
   "clear-node-selection",
+  "check-armwall-update",
+  "apply-armwall-update",
 ]);
 
 async function moveNodeOrder(id, direction) {
@@ -492,11 +494,15 @@ async function handleAction(button) {
         }))
       )
         return;
-      await request("/api/backups/restore", {
+      const restored = await request("/api/backups/restore", {
         method: "POST",
         body: { name },
       });
-      toast("配置已恢复");
+      if (restored && Array.isArray(restored.warnings) && restored.warnings.length) {
+        toast("配置已恢复，但部分项已停用：" + restored.warnings.join("；"), true);
+      } else {
+        toast("配置已恢复");
+      }
       await loadState(false);
       await loadBackups();
     } else if (action === "delete-backup") {
@@ -543,7 +549,8 @@ async function handleAction(button) {
       setToken("");
       markUnauthorized();
       toast("本地 Token 已清除，下次操作时会要求重新输入");
-    }
+    } else if (action === "check-armwall-update") await checkArmwallUpdate(button);
+    else if (action === "apply-armwall-update") await applyArmwallUpdate(button);
   } catch (error) {
     toast(error.message, true);
   } finally {

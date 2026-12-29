@@ -246,3 +246,4 @@ stateDiagram-v2
    - 将 [`storage.go`](../storage.go) `saveDB` 的全量清空重写优化为按节点 ID 差量 Upsert，减少大节点列表下的 eMMC/SD 卡写入磨损；
    - 完善多配置文件与数据库跨资源崩溃恢复日志。
 5. **自动化与供应链加固**：在 CI 中引入轻量 Linux Network Namespace 集成验证 `gateway.sh` 生命周期；评估核心/发行版资产独立签名校验。
+6. **普通路由器旁路由高可用与断网容灾（已评估存档）**：针对“普通家用路由器无 SSH、仅支持设置 DHCP 网关且终端零改动”场景，后续可落地「`.233` + `.217` Keepalived VRRP 单播虚拟网关 VIP + ArmWall 本机 TPROXY Fail-Open 看门狗」组合方案，详见 [运维手册第六章](OPS.md#六普通路由器旁路由高可用与断网容灾评估待落地存档)。
