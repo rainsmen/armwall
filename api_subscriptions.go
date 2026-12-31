@@ -2,6 +2,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"strings"
@@ -13,11 +14,27 @@ func apiSubscriptionUpdate(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
-	if err := updateSubscriptionsWithForceContext(r.Context(), true); err != nil {
-		http.Error(w, err.Error(), http.StatusBadGateway)
+	summary, err := updateSubscriptionsDetailed(r.Context(), true)
+	if err != nil {
+		if summary.Committed && summary.Failed > 0 {
+			w.WriteHeader(http.StatusMultiStatus)
+			_ = json.NewEncoder(w).Encode(map[string]any{
+				"updated": false,
+				"partial": true,
+				"error":   err.Error(),
+				"summary": summary,
+			})
+			return
+		}
+		w.WriteHeader(http.StatusBadGateway)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"updated": false,
+			"error":   err.Error(),
+			"summary": summary,
+		})
 		return
 	}
-	json.NewEncoder(w).Encode(map[string]any{"updated": true})
+	json.NewEncoder(w).Encode(map[string]any{"updated": true, "summary": summary})
 }
 
 func apiSubscriptionUpdateOne(w http.ResponseWriter, r *http.Request) {
@@ -50,6 +67,11 @@ func apiSubscriptionUpdateOne(w http.ResponseWriter, r *http.Request) {
 	fetchStart := time.Now()
 	nodes, err := fetchSubscriptionFn(r.Context(), targetURL)
 	if err != nil {
+		var valErr *subscriptionValidationError
+		if errors.As(err, &valErr) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}
@@ -118,6 +140,11 @@ func apiSubscription(w http.ResponseWriter, r *http.Request) {
 	fetchStart := time.Now()
 	nodes, err := fetchSubscriptionFn(r.Context(), v.URL)
 	if err != nil {
+		var valErr *subscriptionValidationError
+		if errors.As(err, &valErr) {
+			http.Error(w, err.Error(), http.StatusUnprocessableEntity)
+			return
+		}
 		http.Error(w, err.Error(), http.StatusBadGateway)
 		return
 	}

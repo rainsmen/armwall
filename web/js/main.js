@@ -78,12 +78,33 @@ $("configImportFile").addEventListener("change", async (event) => {
   if (!file) return;
   try {
     const data = JSON.parse(await file.text());
+    if (!data || typeof data !== "object" || Array.isArray(data) || !Object.keys(data).length) {
+      throw new Error("无效的配置文件：必须是 ArmWall 配置 JSON 对象");
+    }
+    let store = data;
+    if ("format" in data || "store" in data) {
+      if (data.format !== "armwall-config-v1" || !data.store || typeof data.store !== "object" || Array.isArray(data.store)) {
+        throw new Error("不支持的配置导出格式（需为 armwall-config-v1）");
+      }
+      store = data.store;
+    }
+    const curNodes = (appState.nodes || []).length;
+    const nextNodes = Array.isArray(store.nodes || store.Nodes) ? (store.nodes || store.Nodes).length : 0;
+    const curSubs = (appState.subscriptions || []).length;
+    const nextSubs = Array.isArray(store.subscriptions || store.Subscriptions) ? (store.subscriptions || store.Subscriptions).length : 0;
+    const curStrategies = (appState.strategy_groups || []).length;
+    const nextStrategies = Array.isArray(store.strategy_groups || store.StrategyGroups) ? (store.strategy_groups || store.StrategyGroups).length : 0;
+    const curACLs = (appState.acl_rules || []).length;
+    const nextACLs = Array.isArray(store.acl_rules || store.ACLRules) ? (store.acl_rules || store.ACLRules).length : 0;
+    const nextMode = store.mode || store.Mode || appState.mode || "bypass_cn";
+    const emptiesNodes = curNodes > 0 && nextNodes === 0;
+    const summary = `节点 ${curNodes}→${nextNodes}，订阅 ${curSubs}→${nextSubs}，策略组 ${curStrategies}→${nextStrategies}，ACL ${curACLs}→${nextACLs}，模式 ${nextMode}`;
     if (
       !(await showConfirmModal({
         title: "导入配置",
-        message: "确认导入此配置？当前配置会先自动备份。",
+        message: `${emptiesNodes ? "警告：导入后当前所有节点将被清空！\n" : ""}变更摘要：${summary}。\n确认导入此配置？当前配置会先自动备份。`,
         confirmText: "确认导入",
-        danger: false,
+        danger: emptiesNodes,
       }))
     )
       return;

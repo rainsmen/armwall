@@ -204,6 +204,10 @@ func apiNode(w http.ResponseWriter, r *http.Request, s Store) {
 		return
 	}
 	s.Nodes = append(s.Nodes, n)
+	if err := validateStoreLimits(s); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
@@ -367,6 +371,10 @@ func apiNodeCopy(w http.ResponseWriter, r *http.Request, s Store) {
 				return
 			}
 			s.Nodes = append(s.Nodes, n)
+			if err := validateStoreLimits(s); err != nil {
+				http.Error(w, err.Error(), 400)
+				return
+			}
 			if err := persistStore(s, true); err != nil {
 				http.Error(w, err.Error(), 500)
 				return
@@ -566,7 +574,10 @@ func apiNodeSelect(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "method", http.StatusMethodNotAllowed)
 		return
 	}
-	var v struct{ ID string }
+	var v struct {
+		ID                     string `json:"id"`
+		ConfirmDisableFailover bool   `json:"confirm_disable_failover"`
+	}
 	if err := decodeJSONBody(r, &v); err != nil {
 		http.Error(w, "invalid json", 400)
 		return
@@ -583,12 +594,20 @@ func apiNodeSelect(w http.ResponseWriter, r *http.Request, s Store) {
 		return
 	}
 	s.SelectedNode = v.ID
+	if s.Failover.Enabled && countEffectiveFailoverBackups(s.Failover, s) == 0 && !v.ConfirmDisableFailover {
+		w.WriteHeader(http.StatusConflict)
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"error":                 "切换到该节点后没有剩余可用备用节点，故障转移将被自动关闭",
+			"will_disable_failover": true,
+		})
+		return
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
 	defaultFailover.notify()
-	json.NewEncoder(w).Encode(s)
+	json.NewEncoder(w).Encode(committedStore(s))
 }
 
 func apiNodeImport(w http.ResponseWriter, r *http.Request, s Store) {
@@ -615,6 +634,10 @@ func apiNodeImport(w http.ResponseWriter, r *http.Request, s Store) {
 		}
 	}
 	s.Nodes = append(s.Nodes, nodes...)
+	if err := validateStoreLimits(s); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
 	if err := persistStore(s, true); err != nil {
 		http.Error(w, err.Error(), 500)
 		return

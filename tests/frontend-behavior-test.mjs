@@ -63,10 +63,37 @@ const escapeHTML = (s) => String(s ?? "");
   }).pollArmwallUpdate({ taskID: "t", expectedVersion: "v0.9.2", sleep, maxAttempts: 3 });
   assert.equal(r.outcome, "rolled_back");
 
-  // Target version (with/without v prefix) succeeds; stopped proxy gives a warning.
-  r = await mk((url, _o, text) => {
+  // Running task with matching /api/state version MUST wait for watchdog; if
+  // watchdog rolls back, outcome is rolled_back rather than false completed.
+  let calls = 0;
+  r = await mk((url) => {
+    if (url.startsWith("/api/system/update/status")) {
+      calls++;
+      return {
+        task:
+          calls < 2
+            ? { state: "running", stage: "restarting", pre_active_services: ["armwall-sing-box.service"] }
+            : { state: "rolled_back", message: "rolled back", rollback_bundle_dir: "/tmp/bundle" },
+      };
+    }
+    if (url === "/api/state") return { version: "0.9.2" };
+  }).pollArmwallUpdate({ taskID: "t", expectedVersion: "v0.9.2", sleep, maxAttempts: 5 });
+  assert.equal(r.outcome, "rolled_back");
+  assert.equal(r.task.rollback_bundle_dir, "/tmp/bundle");
+
+  // Completed task with mismatched old version must NOT succeed.
+  r = await mk((url) => {
     if (url.startsWith("/api/system/update/status"))
-      return { task: { state: "running", pre_active_services: ["armwall-sing-box.service"] } };
+      return { task: { state: "completed", target_version: "0.9.2" } };
+    if (url === "/api/state") return { version: "0.9.1-dev" };
+  }).pollArmwallUpdate({ taskID: "t", expectedVersion: "v0.9.2", sleep, maxAttempts: 3 });
+  assert.equal(r.outcome, "timeout");
+  assert.equal(r.lastObservedVersion, "0.9.1-dev");
+
+  // Watchdog-confirmed completed task with target version succeeds; stopped proxy gives a warning.
+  r = await mk((url) => {
+    if (url.startsWith("/api/system/update/status"))
+      return { task: { state: "completed", pre_active_services: ["armwall-sing-box.service"] } };
     if (url === "/api/state") return { version: "0.9.2" };
     if (url === "/api/service/status") return "inactive\n";
   }).pollArmwallUpdate({ taskID: "t", expectedVersion: "v0.9.2", sleep, maxAttempts: 3 });
@@ -102,6 +129,10 @@ const escapeHTML = (s) => String(s ?? "");
   out = run({ ...base, state: "failed_over" });
   assert.match(out.banner.innerHTML, /故障转移生效中/);
   assert.equal(out.btn.hidden, false);
+  out = run({ ...base, state: "degraded", active_node_id: "a", desired_node_id: "b", last_error: "clash 500" });
+  assert.equal(out.banner.hidden, false);
+  assert.match(out.banner.innerHTML, /切换未生效/);
+  assert.match(out.banner.className, /danger/);
 }
 
 // ---- Issue 08: primary node is never offered as a backup -----------------

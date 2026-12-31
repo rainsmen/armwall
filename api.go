@@ -86,10 +86,31 @@ var lockedAPIRoutes = map[string]func(http.ResponseWriter, *http.Request, Store)
 // write mutex is acquired. Store snapshots are still protected by the
 // cross-process file lock, while network, systemctl, and core-update I/O do
 // not block unrelated API writes.
+func isMutatingUnlockedAPI(r *http.Request) bool {
+	if r.Method == http.MethodGet || r.Method == http.MethodHead {
+		return false
+	}
+	switch r.URL.Path {
+	case "/api/subscription", "/api/subscription/update", "/api/subscription/update-one",
+		"/api/rules/update", "/api/core/update", "/api/core/upload", "/api/failover/failback":
+		return true
+	}
+	return false
+}
+
+func writeUpdateInstallingConflict(w http.ResponseWriter) {
+	w.WriteHeader(http.StatusConflict)
+	_ = json.NewEncoder(w).Encode(map[string]string{"error": "系统正在安装更新，请稍后再试"})
+}
+
 func handleUnlockedAPI(w http.ResponseWriter, r *http.Request) bool {
 	handler, ok := unlockedAPIRoutes[r.URL.Path]
 	if !ok {
 		return false
+	}
+	if isMutatingUnlockedAPI(r) && armwallUpdateInstalling.Load() {
+		writeUpdateInstallingConflict(w)
+		return true
 	}
 	handler(w, r)
 	return true
@@ -99,6 +120,10 @@ func api(w http.ResponseWriter, r *http.Request) {
 	setSecurityHeaders(w)
 	w.Header().Set("Content-Type", "application/json")
 	if handleUnlockedAPI(w, r) {
+		return
+	}
+	if armwallUpdateInstalling.Load() {
+		writeUpdateInstallingConflict(w)
 		return
 	}
 	mu.Lock()

@@ -163,3 +163,75 @@ func TestConfigImportTwoPhaseDetourValidation(t *testing.T) {
 		t.Fatal("expected cycle in imported archive to be rejected")
 	}
 }
+
+func TestConfigArchiveRejectsArbitraryJSON(t *testing.T) {
+	cases := []struct {
+		name string
+		body string
+	}{
+		{"empty_object", `{}`},
+		{"null", `null`},
+		{"array", `[]`},
+		{"arbitrary_object", `{"foo":"bar"}`},
+		{"package_json", `{"name":"app","version":"1.0.0","dependencies":{}}`},
+		{"singbox_json", `{"inbounds":[],"outbounds":[],"route":{}}`},
+		{"bad_format", `{"format":"other-v1","store":{"mode":"global"}}`},
+		{"null_store", `{"format":"armwall-config-v1","store":null}`},
+		{"extra_envelope_key", `{"format":"armwall-config-v1","store":{"mode":"global"},"evil":1}`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := parseConfigArchive([]byte(tc.body)); err == nil {
+				t.Fatalf("expected %s (%s) to be rejected", tc.name, tc.body)
+			}
+		})
+	}
+}
+
+func TestStoreRecordLimitsEnforcedConsistently(t *testing.T) {
+	nodes := make([]Node, maxStoreNodes)
+	for i := range nodes {
+		nodes[i] = Node{
+			ID:       "n-" + string(rune('a'+i%26)) + "-" + strings.Repeat("0", 0) + strings.TrimSpace(strings.ReplaceAll(filepath.Base("/"+string(rune(i))), "/", "")),
+			Name:     "node",
+			Type:     "shadowsocks",
+			Server:   "1.2.3.4",
+			Port:     8388,
+			Method:   "aes-128-gcm",
+			Password: "pw",
+			Enabled:  true,
+		}
+		nodes[i].ID = "n" + strings.Repeat("x", 0) + string(rune('a'+(i%26))) + "-" + string(rune('a'+((i/26)%26))) + "-" + string(rune('a'+((i/676)%26))) + "-" + string(rune('a'+((i/17576)%26)))
+	}
+	// Quick ACL & strategy group boundary checks (1000 vs 1001).
+	acls := make([]ACLRule, maxStoreACLRules)
+	for i := range acls {
+		acls[i] = ACLRule{ID: "acl-" + strings.TrimSpace(string(rune('a'+(i%26)))) + string(rune('0'+(i/26))), Name: "r", Enabled: true, SourceCIDRs: []string{"10.0.0.1/32"}, Outbound: "direct"}
+	}
+	setupAPITest(t, Store{Mode: "global", ProxyPort: 11080, ACLRules: acls})
+	if rec := callAPI(t, "/api/acl", `{"name":"extra","enabled":true,"source_cidrs":["10.0.0.2/32"],"outbound":"direct"}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when exceeding ACL limit, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	strats := make([]StrategyGroup, maxStoreStrategyGroups)
+	for i := range strats {
+		strats[i] = StrategyGroup{ID: "sg-" + string(rune('a'+(i%26))) + string(rune('0'+(i/26))), Name: "g", Type: "selector", NodeIDs: []string{"n1"}, Disabled: true}
+	}
+	setupAPITest(t, Store{
+		Mode:           "global",
+		ProxyPort:      11080,
+		Nodes:          []Node{{ID: "n1", Name: "n1", Type: "shadowsocks", Server: "1.2.3.4", Port: 8388, Method: "aes-128-gcm", Password: "pw", Enabled: true}},
+		StrategyGroups: strats,
+	})
+	if rec := callAPI(t, "/api/strategy", `{"name":"extra-sg","type":"selector","node_ids":["n1"]}`); rec.Code != http.StatusBadRequest {
+		t.Fatalf("expected 400 when exceeding strategy limit, got %d %s", rec.Code, rec.Body.String())
+	}
+
+	// Verify validateStoreLimits catches maxStoreNodes+1 and allows maxStoreNodes.
+	if err := validateStoreLimits(Store{Nodes: nodes}); err != nil {
+		t.Fatalf("expected %d nodes to be allowed: %v", maxStoreNodes, err)
+	}
+	if err := validateStoreLimits(Store{Nodes: append(nodes, nodes[0])}); err == nil {
+		t.Fatalf("expected %d nodes to be rejected", maxStoreNodes+1)
+	}
+}

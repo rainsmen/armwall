@@ -65,3 +65,6 @@ jobs:
 
       - name: JS syntax
         run: for script in web/js/*.js; do node --check "$script"; done
+
+      - name: Frontend behavior tests
+        run: node tests/frontend-behavior-test.mjs

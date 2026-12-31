@@ -37,6 +37,7 @@ type FailoverStatus struct {
 	State                string          `json:"state"`
 	PrimaryNodeID        string          `json:"primary_node_id,omitempty"`
 	ActiveNodeID         string          `json:"active_node_id,omitempty"`
+	DesiredNodeID        string          `json:"desired_node_id,omitempty"`
 	Chain                []string        `json:"chain,omitempty"`
 	ConsecutiveFailures  int             `json:"consecutive_failures"`
 	PrimaryRecoveryCount int             `json:"primary_recovery_count"`
@@ -149,6 +150,7 @@ func (m *failoverManager) syncConfigState(s Store) (chain []string, active bool,
 		m.st.State = "disabled"
 		m.st.PrimaryNodeID = resolvePrimaryNode(s)
 		m.st.ActiveNodeID = m.st.PrimaryNodeID
+		m.st.DesiredNodeID = ""
 		m.st.Chain = nil
 		m.st.ConsecutiveFailures = 0
 		m.st.PrimaryRecoveryCount = 0
@@ -169,6 +171,7 @@ func (m *failoverManager) syncConfigState(s Store) (chain []string, active bool,
 		m.st.State = "inactive"
 		m.st.PrimaryNodeID = resolvePrimaryNode(s)
 		m.st.ActiveNodeID = m.st.PrimaryNodeID
+		m.st.DesiredNodeID = ""
 		m.st.Chain = nil
 		m.st.ConsecutiveFailures = 0
 		m.st.PrimaryRecoveryCount = 0
@@ -185,6 +188,7 @@ func (m *failoverManager) syncConfigState(s Store) (chain []string, active bool,
 	if m.st.PrimaryNodeID != primary || m.st.ActiveNodeID == "" || !slices.Contains(chain, m.st.ActiveNodeID) {
 		m.st.PrimaryNodeID = primary
 		m.st.ActiveNodeID = primary
+		m.st.DesiredNodeID = ""
 		m.st.ConsecutiveFailures = 0
 		m.st.PrimaryRecoveryCount = 0
 		m.st.LastActiveDelayMS = 0
@@ -248,61 +252,125 @@ func (m *failoverManager) step(ctx context.Context) time.Duration {
 	primary := chain[0]
 	m.mu.RLock()
 	activeNode := m.st.ActiveNodeID
+	desiredNode := m.st.DesiredNodeID
 	prevState := m.st.State
 	m.mu.RUnlock()
 
 	if activeNode == "" || !slices.Contains(chain, activeNode) {
 		activeNode = primary
 	}
+	if desiredNode == "" || !slices.Contains(chain, desiredNode) {
+		desiredNode = activeNode
+	}
 
 	// If sing-box restarted externally (e.g. rule/subscription update), the
-	// selector resets to its default (primary). Re-align to our active backup
-	// so traffic does not fall back onto a known-failed primary.
-	if activeNode != primary && m.proxyNowFn != nil {
-		if nowTag, nowErr := m.proxyNowFn(failoverOutboundTag); nowErr == nil && nowTag != "" && nowTag != activeNode {
-			if selErr := m.selectFn(failoverOutboundTag, activeNode); selErr == nil {
+	// selector resets to its default (primary). Verify actual selector state and
+	// re-align to our desired backup; never swallow query/realign errors or
+	// report the desired backup as healthy active when traffic is elsewhere.
+	var realignErr error
+	if m.proxyNowFn != nil {
+		nowTag, nowErr := m.proxyNowFn(failoverOutboundTag)
+		if nowErr != nil {
+			realignErr = fmt.Errorf("query current outbound failed: %w", nowErr)
+			log.Printf("failover: %v", realignErr)
+		} else if desiredNode != primary && nowTag != "" && nowTag != desiredNode {
+			if selErr := m.selectFn(failoverOutboundTag, desiredNode); selErr != nil {
+				realignErr = fmt.Errorf("realign %s -> %s failed: %w", nowTag, desiredNode, selErr)
+				if slices.Contains(chain, nowTag) {
+					activeNode = nowTag
+				}
+			} else if readBack, cErr := m.confirmSelected(desiredNode); cErr != nil {
+				realignErr = cErr
+				if readBack != "" && slices.Contains(chain, readBack) {
+					activeNode = readBack
+				} else if slices.Contains(chain, nowTag) {
+					activeNode = nowTag
+				}
+			} else {
+				activeNode = desiredNode
 				now := m.nowFn()
 				m.mu.Lock()
+				m.st.ActiveNodeID = desiredNode
+				m.st.DesiredNodeID = ""
 				m.appendEventLocked(FailoverEvent{
 					Time:    now,
 					Type:    "realigned",
 					From:    nowTag,
-					To:      activeNode,
-					Message: fmt.Sprintf("检测到出站重置为 %s，已重新对齐至备用节点 %s", nodeDisplayName(s, nowTag), nodeDisplayName(s, activeNode)),
+					To:      desiredNode,
+					Message: fmt.Sprintf("检测到出站重置为 %s，已重新对齐至备用节点 %s", nodeDisplayName(s, nowTag), nodeDisplayName(s, desiredNode)),
 				})
 				m.mu.Unlock()
-				log.Printf("failover: realigned %s from %s back to active backup %s", failoverOutboundTag, nowTag, activeNode)
+				log.Printf("failover: realigned %s from %s back to active backup %s", failoverOutboundTag, nowTag, desiredNode)
+			}
+			if realignErr != nil {
+				now := m.nowFn()
+				m.mu.Lock()
+				m.st.ActiveNodeID = activeNode
+				m.st.DesiredNodeID = desiredNode
+				m.st.State = "degraded"
+				m.st.LastError = realignErr.Error()
+				m.appendEventLocked(FailoverEvent{
+					Time:    now,
+					Type:    "realign_failed",
+					From:    activeNode,
+					To:      desiredNode,
+					Message: fmt.Sprintf("重新对齐至备用节点 %s 失败（当前实际仍为 %s）：%v", nodeDisplayName(s, desiredNode), nodeDisplayName(s, activeNode), realignErr),
+				})
+				m.mu.Unlock()
+				log.Printf("failover: %v", realignErr)
+			}
+		} else if nowTag != "" && slices.Contains(chain, nowTag) {
+			activeNode = nowTag
+			if nowTag == desiredNode {
+				m.mu.Lock()
+				m.st.DesiredNodeID = ""
+				m.mu.Unlock()
 			}
 		}
 	}
 
-	// Probe currently active node.
+	// Probe the node actually carrying traffic.
 	activeDelay, activeErr := m.probeFn(activeNode, testURL)
 	now := m.nowFn()
 
 	if activeErr == nil {
 		m.mu.Lock()
 		m.st.LastCheckAt = now
+		m.st.ActiveNodeID = activeNode
 		m.st.ConsecutiveFailures = 0
 		m.st.LastActiveDelayMS = activeDelay
-		m.st.LastError = ""
 		if activeNode == primary {
-			m.st.State = "healthy"
 			m.st.LastPrimaryDelayMS = activeDelay
 			m.st.PrimaryRecoveryCount = 0
+		}
+		if realignErr != nil {
+			m.st.State = "degraded"
+			m.st.LastError = realignErr.Error()
 		} else {
-			m.st.State = "failed_over"
+			m.st.DesiredNodeID = ""
+			m.st.LastError = ""
+			if activeNode == primary {
+				m.st.State = "healthy"
+			} else {
+				m.st.State = "failed_over"
+			}
 		}
 		m.mu.Unlock()
 	} else {
 		m.mu.Lock()
 		m.st.LastCheckAt = now
+		m.st.ActiveNodeID = activeNode
 		m.st.ConsecutiveFailures++
 		fails := m.st.ConsecutiveFailures
 		m.st.LastActiveDelayMS = 0
-		m.st.LastError = activeErr.Error()
-		if activeNode == primary && fails < failureThreshold {
+		if realignErr != nil {
+			m.st.LastError = fmt.Sprintf("%v; %v", realignErr, activeErr)
 			m.st.State = "degraded"
+		} else {
+			m.st.LastError = activeErr.Error()
+			if activeNode == primary && fails < failureThreshold {
+				m.st.State = "degraded"
+			}
 		}
 		m.mu.Unlock()
 
@@ -323,8 +391,22 @@ func (m *failoverManager) step(ctx context.Context) time.Duration {
 				if selErr := m.selectFn(failoverOutboundTag, candidate); selErr != nil {
 					m.mu.Lock()
 					m.st.LastError = selErr.Error()
+					m.st.State = "degraded"
+					m.st.DesiredNodeID = candidate
 					m.mu.Unlock()
 					log.Printf("failover: switch %s -> %s failed: %v", activeNode, candidate, selErr)
+					return nextInterval
+				}
+				if readBack, cErr := m.confirmSelected(candidate); cErr != nil {
+					m.mu.Lock()
+					if readBack != "" && slices.Contains(chain, readBack) {
+						m.st.ActiveNodeID = readBack
+					}
+					m.st.DesiredNodeID = candidate
+					m.st.State = "degraded"
+					m.st.LastError = cErr.Error()
+					m.mu.Unlock()
+					log.Printf("failover: switch %s -> %s not confirmed: %v", activeNode, candidate, cErr)
 					return nextInterval
 				}
 				switchTime := m.nowFn()
@@ -338,6 +420,7 @@ func (m *failoverManager) step(ctx context.Context) time.Duration {
 				}
 				m.mu.Lock()
 				m.st.ActiveNodeID = candidate
+				m.st.DesiredNodeID = ""
 				m.st.State = nextState
 				m.st.ConsecutiveFailures = 0
 				m.st.PrimaryRecoveryCount = 0
@@ -408,12 +491,27 @@ func (m *failoverManager) step(ctx context.Context) time.Duration {
 			if selErr := m.selectFn(failoverOutboundTag, primary); selErr != nil {
 				m.mu.Lock()
 				m.st.LastError = selErr.Error()
+				m.st.State = "degraded"
+				m.st.DesiredNodeID = primary
 				m.mu.Unlock()
 				log.Printf("failover: failback to primary %s failed: %v", primary, selErr)
 				return nextInterval
 			}
+			if readBack, cErr := m.confirmSelected(primary); cErr != nil {
+				m.mu.Lock()
+				if readBack != "" && slices.Contains(chain, readBack) {
+					m.st.ActiveNodeID = readBack
+				}
+				m.st.DesiredNodeID = primary
+				m.st.State = "degraded"
+				m.st.LastError = cErr.Error()
+				m.mu.Unlock()
+				log.Printf("failover: failback to primary %s not confirmed: %v", primary, cErr)
+				return nextInterval
+			}
 			m.mu.Lock()
 			m.st.ActiveNodeID = primary
+			m.st.DesiredNodeID = ""
 			m.st.State = "healthy"
 			m.st.ConsecutiveFailures = 0
 			m.st.PrimaryRecoveryCount = 0
@@ -484,6 +582,20 @@ func (m *failoverManager) checkNow(ctx context.Context) FailoverStatus {
 	return m.status()
 }
 
+func (m *failoverManager) confirmSelected(expected string) (string, error) {
+	if m.proxyNowFn == nil {
+		return expected, nil
+	}
+	nowTag, err := m.proxyNowFn(failoverOutboundTag)
+	if err != nil {
+		return "", fmt.Errorf("confirm outbound %s failed: %w", expected, err)
+	}
+	if nowTag != "" && nowTag != expected {
+		return nowTag, fmt.Errorf("selector read-back mismatch: actual %s, desired %s", nowTag, expected)
+	}
+	return expected, nil
+}
+
 func (m *failoverManager) failbackNow(ctx context.Context) (FailoverStatus, error) {
 	m.checkMu.Lock()
 	defer m.checkMu.Unlock()
@@ -503,10 +615,22 @@ func (m *failoverManager) failbackNow(ctx context.Context) (FailoverStatus, erro
 	if err := m.selectFn(failoverOutboundTag, primary); err != nil {
 		return m.status(), err
 	}
+	if readBack, cErr := m.confirmSelected(primary); cErr != nil {
+		m.mu.Lock()
+		if readBack != "" && slices.Contains(chain, readBack) {
+			m.st.ActiveNodeID = readBack
+		}
+		m.st.DesiredNodeID = primary
+		m.st.State = "degraded"
+		m.st.LastError = cErr.Error()
+		m.mu.Unlock()
+		return m.status(), cErr
+	}
 	now := m.nowFn()
 	m.mu.Lock()
 	prev := m.st.ActiveNodeID
 	m.st.ActiveNodeID = primary
+	m.st.DesiredNodeID = ""
 	m.st.State = "healthy"
 	m.st.ConsecutiveFailures = 0
 	m.st.PrimaryRecoveryCount = 0

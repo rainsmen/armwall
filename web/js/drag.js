@@ -82,6 +82,7 @@ function cancelPendingDrag() {
   if (!nodeDrag.pending) return;
   clearTimeout(nodeDrag.pending.timer);
   nodeDrag.pending = null;
+  if (!nodeDrag.row && typeof flushPendingFailoverBadges === "function") flushPendingFailoverBadges();
 }
 
 function activateRowDrag(row, pointerId, clientY, captureEl, haptic = false) {
@@ -118,6 +119,7 @@ function endNodeDrag(commit) {
   nodeDrag.pointerId = null;
   nodeDrag.captureEl = null;
   nodeDrag.target = null;
+  if (typeof flushPendingFailoverBadges === "function") flushPendingFailoverBadges();
   if (!commit || !row || !target || target === row) return;
 
   const dragged = row.dataset.nodeId;

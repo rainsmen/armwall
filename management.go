@@ -8,6 +8,7 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"reflect"
 	"sort"
 	"strings"
 	"sync"
@@ -46,28 +47,75 @@ func parseConfigArchive(data []byte) (Store, error) {
 	return s, err
 }
 
+var storeFieldTagMap = func() map[string]string {
+	m := map[string]string{}
+	t := reflect.TypeOf(Store{})
+	for i := 0; i < t.NumField(); i++ {
+		f := t.Field(i)
+		tag := strings.Split(f.Tag.Get("json"), ",")[0]
+		if tag == "" || tag == "-" {
+			tag = f.Name
+		}
+		m[strings.ToLower(tag)] = tag
+		m[strings.ToLower(f.Name)] = tag
+	}
+	return m
+}()
+
 // parseConfigArchiveWithWarnings parses and validates an archive. Dependants
 // broken by earlier node deletions/disables (small strategy groups, ACL rules,
 // failover lists, chained nodes) are degraded to disabled with a warning
 // instead of rejecting the whole archive, so such backups stay restorable.
 func parseConfigArchiveWithWarnings(data []byte) (Store, []string, error) {
-	var envelope struct {
-		Format string          `json:"format"`
-		Store  json.RawMessage `json:"store"`
-	}
-	if err := json.Unmarshal(data, &envelope); err != nil {
+	var top map[string]json.RawMessage
+	if err := json.Unmarshal(data, &top); err != nil {
 		return Store{}, nil, fmt.Errorf("invalid configuration JSON: %w", err)
 	}
-	var s Store
-	if envelope.Format != "" || len(envelope.Store) > 0 {
-		if envelope.Format != configArchiveFormat || len(envelope.Store) == 0 {
+	if len(top) == 0 {
+		return Store{}, nil, fmt.Errorf("invalid configuration JSON: expected non-empty object")
+	}
+	_, hasFormat := top["format"]
+	_, hasStore := top["store"]
+	var rawStore []byte
+	if hasFormat || hasStore {
+		for k := range top {
+			if k != "format" && k != "created_at" && k != "store" {
+				return Store{}, nil, fmt.Errorf("invalid configuration archive: unknown field %q", k)
+			}
+		}
+		var format string
+		if err := json.Unmarshal(top["format"], &format); err != nil || format != configArchiveFormat {
 			return Store{}, nil, fmt.Errorf("unsupported configuration format")
 		}
-		if err := json.Unmarshal(envelope.Store, &s); err != nil {
+		var storeObj map[string]json.RawMessage
+		if err := json.Unmarshal(top["store"], &storeObj); err != nil || storeObj == nil {
+			return Store{}, nil, fmt.Errorf("invalid configuration store: expected object")
+		}
+		rawStore = top["store"]
+	} else {
+		normalized := make(map[string]json.RawMessage, len(top))
+		for k, v := range top {
+			canonical, ok := storeFieldTagMap[strings.ToLower(k)]
+			if !ok {
+				return Store{}, nil, fmt.Errorf("invalid configuration store: unknown field %q", k)
+			}
+			normalized[canonical] = v
+		}
+		reencoded, err := json.Marshal(normalized)
+		if err != nil {
 			return Store{}, nil, fmt.Errorf("invalid configuration store: %w", err)
 		}
-	} else if err := json.Unmarshal(data, &s); err != nil {
+		rawStore = reencoded
+	}
+	var s Store
+	dec := json.NewDecoder(strings.NewReader(string(rawStore)))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(&s); err != nil {
 		return Store{}, nil, fmt.Errorf("invalid configuration store: %w", err)
+	}
+	var trailing any
+	if err := dec.Decode(&trailing); err != io.EOF {
+		return Store{}, nil, fmt.Errorf("invalid configuration store: trailing data")
 	}
 	warnings, err := validateImportedStoreWithWarnings(&s)
 	if err != nil {
@@ -83,8 +131,8 @@ func validateImportedStore(s *Store) error {
 
 func validateImportedStoreWithWarnings(s *Store) ([]string, error) {
 	var warnings []string
-	if len(s.Nodes) > 10000 || len(s.Subscriptions) > 1000 || len(s.StrategyGroups) > 1000 || len(s.ACLRules) > 1000 {
-		return nil, fmt.Errorf("configuration contains too many records")
+	if err := validateStoreLimits(*s); err != nil {
+		return nil, err
 	}
 	if s.Mode == "" {
 		s.Mode = "bypass_cn"
@@ -155,6 +203,9 @@ func validateImportedStoreWithWarnings(s *Store) ([]string, error) {
 		seenSubscriptions[sub.ID] = true
 		seenURLs[sub.URL] = true
 	}
+	for _, name := range disableBrokenDetourNodes(s) {
+		warnings = append(warnings, fmt.Sprintf("节点 %q 的链式上游已不存在或已停用，已导入为停用状态", name))
+	}
 	seenGroups := map[string]bool{}
 	for i := range s.StrategyGroups {
 		group := &s.StrategyGroups[i]
@@ -163,7 +214,7 @@ func validateImportedStoreWithWarnings(s *Store) ([]string, error) {
 		}
 		if !group.Disabled && importedGroupTooSmall(group, *s) {
 			group.Disabled = true
-			warnings = append(warnings, fmt.Sprintf("策略组 %q 成员不足，已导入为停用状态", group.Name))
+			warnings = append(warnings, fmt.Sprintf("策略组 %q 可用成员不足，已导入为停用状态", group.Name))
 		}
 		if err := validateStrategyGroup(group, *s); err != nil {
 			return nil, fmt.Errorf("strategy %q: %w", group.Name, err)
@@ -189,6 +240,7 @@ func validateImportedStoreWithWarnings(s *Store) ([]string, error) {
 	if err := validateFailoverSettings(&s.Failover, *s); err != nil {
 		return nil, err
 	}
+	// Run detour disable cascade again in case strategy groups were disabled above.
 	for _, name := range disableBrokenDetourNodes(s) {
 		warnings = append(warnings, fmt.Sprintf("节点 %q 的链式上游已不存在或已停用，已导入为停用状态", name))
 	}
@@ -200,18 +252,7 @@ func validateImportedStoreWithWarnings(s *Store) ([]string, error) {
 }
 
 func importedGroupTooSmall(group *StrategyGroup, s Store) bool {
-	existing := make(map[string]bool, len(s.Nodes))
-	for _, n := range s.Nodes {
-		existing[n.ID] = true
-	}
-	seen := map[string]bool{}
-	for _, id := range group.NodeIDs {
-		if existing[id] {
-			seen[id] = true
-		}
-	}
-	t := strings.ToLower(strings.TrimSpace(group.Type))
-	return len(seen) == 0 || (t != "selector" && len(seen) < 2)
+	return !groupMeetsMinSize(*group, enabledNodeSet(s))
 }
 
 // degradeImportedFailover drops unknown backup ids and switches failover off

@@ -80,6 +80,10 @@ func apiStrategy(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	if creating {
 		s.StrategyGroups = append(s.StrategyGroups, group)
+		if err := validateStoreLimits(s); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
 	} else {
 		index := -1
 		for i := range s.StrategyGroups {

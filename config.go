@@ -841,23 +841,30 @@ func config(s Store) map[string]any {
 		// cannot deadlock on remote-dns when the primary node fails.
 		outs = append(outs, buildNodeOutbound(n, naivePorts[n.ID], nativeNaive))
 	}
+	emittedOutbounds := map[string]bool{"direct": true}
+	for id := range nodeTags {
+		emittedOutbounds[id] = true
+	}
 	for _, group := range s.StrategyGroups {
 		if group.Disabled || group.ID == "" || group.Name == "" {
-			continue
-		}
-		members := make([]string, 0, len(group.NodeIDs))
-		for _, id := range group.NodeIDs {
-			if nodeTags[id] {
-				members = append(members, id)
-			}
-		}
-		if len(members) == 0 {
 			continue
 		}
 		groupType := group.Type
 		if groupType != "selector" && groupType != "urltest" {
 			continue
 		}
+		members := make([]string, 0, len(group.NodeIDs))
+		seenMember := map[string]bool{}
+		for _, id := range group.NodeIDs {
+			if nodeTags[id] && !seenMember[id] {
+				seenMember[id] = true
+				members = append(members, id)
+			}
+		}
+		if len(members) == 0 || (groupType != "selector" && len(members) < 2) {
+			continue
+		}
+		emittedOutbounds[group.ID] = true
 		o := map[string]any{"type": groupType, "tag": group.ID, "outbounds": members}
 		if groupType == "selector" {
 			selected := group.Selected
@@ -922,6 +929,9 @@ func config(s Store) map[string]any {
 		if !acl.Enabled {
 			continue
 		}
+		if acl.Outbound != "block" && !emittedOutbounds[acl.Outbound] {
+			continue
+		}
 		if len(acl.SourceCIDRs) > 0 {
 			rule := map[string]any{"source_ip_cidr": acl.SourceCIDRs}
 			applyRuleTarget(rule, acl.Outbound)
@@ -942,6 +952,9 @@ func config(s Store) map[string]any {
 	}
 	macBindings := macACLBindings(s)
 	for _, binding := range macBindings {
+		if binding.Outbound != "block" && !emittedOutbounds[binding.Outbound] {
+			continue
+		}
 		rule := map[string]any{"inbound": []string{binding.Tag}}
 		applyRuleTarget(rule, binding.Outbound)
 		rules = append(rules, rule)

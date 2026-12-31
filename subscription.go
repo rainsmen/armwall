@@ -289,6 +289,9 @@ func fetchSubscription(ctx context.Context, rawURL string) ([]Node, error) {
 			if cleared := clearNaiveInsecure(nodes); cleared > 0 {
 				log.Printf("subscription: ignored insecure flag on %d NaiveProxy nodes; NaiveProxy cannot skip certificate verification", cleared)
 			}
+			if vErr := validateSubscriptionNodes(nodes); vErr != nil {
+				return nil, vErr
+			}
 			return nodes, nil
 		} else {
 			lastErr = fmt.Errorf("no supported nodes")
@@ -379,25 +382,74 @@ func reconcileSubscriptionNodes(existing, fetched []Node, sub Subscription) []No
 	return fetched
 }
 
-// replaceSubscriptionNodes swaps a subscription's nodes for fresh ones, keeping
-// them at the position of the first old node so manual ordering survives.
+// replaceSubscriptionNodes swaps a subscription's nodes for fresh ones while
+// preserving manual ordering: matched node IDs stay in their existing slots,
+// disappeared IDs are dropped, and newly added nodes are inserted right after
+// the last surviving node of that subscription (or at the first removed node's
+// slot when none survive, or appended when the subscription is brand new).
 func replaceSubscriptionNodes(nodes []Node, subID string, fresh []Node) []Node {
+	freshByID := make(map[string]Node, len(fresh))
+	for _, n := range fresh {
+		if n.ID != "" {
+			freshByID[n.ID] = n
+		}
+	}
+	matched := make(map[string]bool, len(fresh))
 	result := make([]Node, 0, len(nodes)+len(fresh))
-	inserted := false
+	firstRemovedIdx := -1
+	lastSurvivingIdx := -1
 	for _, n := range nodes {
 		if n.SubscriptionID != subID {
 			result = append(result, n)
 			continue
 		}
-		if !inserted {
-			result = append(result, fresh...)
-			inserted = true
+		if updated, ok := freshByID[n.ID]; ok {
+			result = append(result, updated)
+			matched[n.ID] = true
+			lastSurvivingIdx = len(result) - 1
+			continue
+		}
+		if firstRemovedIdx < 0 {
+			firstRemovedIdx = len(result)
 		}
 	}
-	if !inserted {
-		result = append(result, fresh...)
+	var added []Node
+	for _, n := range fresh {
+		if n.ID != "" && matched[n.ID] {
+			continue
+		}
+		added = append(added, n)
 	}
-	return result
+	if len(added) == 0 {
+		return result
+	}
+	insertAt := len(result)
+	if lastSurvivingIdx >= 0 {
+		insertAt = lastSurvivingIdx + 1
+	} else if firstRemovedIdx >= 0 {
+		insertAt = firstRemovedIdx
+	}
+	out := make([]Node, 0, len(result)+len(added))
+	out = append(out, result[:insertAt]...)
+	out = append(out, added...)
+	out = append(out, result[insertAt:]...)
+	return out
+}
+
+type SubscriptionRefreshItem struct {
+	ID    string `json:"id"`
+	Name  string `json:"name"`
+	OK    bool   `json:"ok"`
+	Nodes int    `json:"nodes,omitempty"`
+	Error string `json:"error,omitempty"`
+}
+
+type SubscriptionRefreshSummary struct {
+	Total     int                       `json:"total"`
+	Succeeded int                       `json:"succeeded"`
+	Failed    int                       `json:"failed"`
+	Committed bool                      `json:"committed"`
+	Items     []SubscriptionRefreshItem `json:"items"`
 }
 
 func subscriptionDue(sub Subscription, now time.Time) bool {
@@ -413,12 +465,18 @@ func updateSubscriptionsWithForce(force bool) error {
 }
 
 func updateSubscriptionsWithForceContext(ctx context.Context, force bool) error {
+	_, err := updateSubscriptionsDetailed(ctx, force)
+	return err
+}
+
+func updateSubscriptionsDetailed(ctx context.Context, force bool) (SubscriptionRefreshSummary, error) {
+	var summary SubscriptionRefreshSummary
 	s, err := loadStore()
 	if err != nil {
-		return err
+		return summary, err
 	}
 	if len(s.Subscriptions) == 0 {
-		return errNoSubscriptions
+		return summary, errNoSubscriptions
 	}
 	now := time.Now()
 	var subsToFetch []Subscription
@@ -435,7 +493,7 @@ func updateSubscriptionsWithForceContext(ctx context.Context, force bool) error 
 		}
 	}
 	if len(subsToFetch) == 0 {
-		return nil
+		return summary, nil
 	}
 
 	type fetchRes struct {
@@ -456,10 +514,10 @@ func updateSubscriptionsWithForceContext(ctx context.Context, force bool) error 
 	}
 	wg.Wait()
 	if err := ctx.Err(); err != nil {
-		return err
+		return summary, err
 	}
 
-	return withStoreFileLockContext(ctx, func() error {
+	err = withStoreFileLockContext(ctx, func() error {
 		cur, loadErr := loadStore()
 		if loadErr != nil {
 			return loadErr
@@ -482,16 +540,21 @@ func updateSubscriptionsWithForceContext(ctx context.Context, force bool) error 
 				// A newer refresh or a user edit won the race while this fetch ran.
 				continue
 			}
+			name := sub.Name
+			if name == "" {
+				name = res.subID
+			}
+			summary.Total++
 			if res.err != nil {
-				name := sub.Name
-				if name == "" {
-					name = res.subID
-				}
+				summary.Failed++
+				summary.Items = append(summary.Items, SubscriptionRefreshItem{ID: res.subID, Name: name, OK: false, Error: res.err.Error()})
 				errs = append(errs, fmt.Sprintf("%s: %v", name, res.err))
 				continue
 			}
 			nodes := reconcileSubscriptionNodes(cur.Nodes, res.nodes, sub)
 			fetchedBySub[res.subID] = nodes
+			summary.Succeeded++
+			summary.Items = append(summary.Items, SubscriptionRefreshItem{ID: res.subID, Name: name, OK: true, Nodes: len(nodes)})
 			for j := range cur.Subscriptions {
 				if cur.Subscriptions[j].ID == res.subID {
 					cur.Subscriptions[j].LastUpdated = now
@@ -517,11 +580,13 @@ func updateSubscriptionsWithForceContext(ctx context.Context, force bool) error 
 		if err := persistStore(cur, wasRunning); err != nil {
 			return err
 		}
+		summary.Committed = true
 		if len(errs) > 0 {
 			return fmt.Errorf("%s", strings.Join(errs, "; "))
 		}
 		return nil
 	})
+	return summary, err
 }
 
 var errNoSubscriptions = errors.New("no subscriptions configured")

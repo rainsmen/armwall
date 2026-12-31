@@ -56,6 +56,10 @@ func apiAcl(w http.ResponseWriter, r *http.Request, s Store) {
 	}
 	if creating {
 		s.ACLRules = append(s.ACLRules, rule)
+		if err := validateStoreLimits(s); err != nil {
+			http.Error(w, err.Error(), 400)
+			return
+		}
 	} else {
 		index := -1
 		for i := range s.ACLRules {
@@ -182,17 +186,11 @@ func apiRouting(w http.ResponseWriter, r *http.Request, s Store) {
 		http.Error(w, "invalid routing settings", 400)
 		return
 	}
-	valid := map[string]bool{"": true, "same": true, "direct": true}
-	for _, node := range s.Nodes {
-		valid[node.ID] = true
-	}
-	for _, group := range s.StrategyGroups {
-		if !group.Disabled {
-			valid[group.ID] = true
-		}
-	}
+	valid := validOutboundTags(s)
+	valid[""] = true
+	valid["same"] = true
 	if !valid[v.TCPOutbound] || !valid[v.UDPOutbound] {
-		http.Error(w, "unknown routing outbound", 400)
+		http.Error(w, "unknown or disabled routing outbound", 400)
 		return
 	}
 	if v.DNS != nil {

@@ -28,7 +28,13 @@ async function testNode(id, method, button = null) {
   }
 }
 
+let activeBatchTest = null;
+
 async function batchTestNodes(method, button) {
+  if (activeBatchTest) {
+    activeBatchTest.controller.abort();
+    return;
+  }
   let ids = selectedNodeIDs();
   if (!ids.length) {
     ids = filteredNodes().map((n) => n.id);
@@ -36,32 +42,60 @@ async function batchTestNodes(method, button) {
   if (!ids.length) {
     throw new Error("没有可测试的节点");
   }
+  const CHUNK_SIZE = 20;
+  const controller = new AbortController();
+  const state = { controller, method };
+  activeBatchTest = state;
   const old = button.textContent;
-  button.disabled = true;
-  button.textContent = `测试中 (${ids.length})...`;
+  const updateLabel = (done) => {
+    button.textContent = `取消测速 (${done}/${ids.length})`;
+  };
+  button.disabled = false;
+  updateLabel(0);
+  let done = 0;
+  let okCount = 0;
+  let aborted = false;
   try {
-    toast(`正在批量 ${method.toUpperCase()} 测试 ${ids.length} 个节点...`);
-    const data = await request("/api/node/batch-test", {
-      method: "POST",
-      body: { ids, method },
-      timeoutMs: 180000,
-    });
-    if (data && data.results) {
-      let okCount = 0;
-      for (const [id, res] of Object.entries(data.results)) {
-        if (res.error || res.ms < 0) {
-          nodeTests.set(id, { error: true, method, message: res.error });
-        } else {
-          okCount++;
-          nodeTests.set(id, { ms: res.ms, method });
+    toast(`正在批量 ${method.toUpperCase()} 测试 ${ids.length} 个节点（点击按钮可取消）...`);
+    for (let i = 0; i < ids.length; i += CHUNK_SIZE) {
+      if (controller.signal.aborted) {
+        aborted = true;
+        break;
+      }
+      const chunk = ids.slice(i, i + CHUNK_SIZE);
+      const data = await request("/api/node/batch-test", {
+        method: "POST",
+        body: { ids: chunk, method },
+        timeoutMs: 60000,
+        signal: controller.signal,
+      });
+      if (data && data.results) {
+        for (const [id, res] of Object.entries(data.results)) {
+          if (res.error || res.ms < 0) {
+            nodeTests.set(id, { error: true, method, message: res.error });
+          } else {
+            okCount++;
+            nodeTests.set(id, { ms: res.ms, method });
+          }
         }
       }
+      done += chunk.length;
+      updateLabel(done);
       renderNodes();
+    }
+    if (aborted) {
+      toast(`已取消批量测速：已完成 ${done}/${ids.length}（${okCount} 成功）`);
+    } else {
       toast(`批量 ${method.toUpperCase()} 完成：${okCount}/${ids.length} 成功`);
     }
   } catch (err) {
-    toast(`批量测试失败: ${err.message}`, true);
+    if (err.name === "AbortError" || controller.signal.aborted) {
+      toast(`已取消批量测速：已完成 ${done}/${ids.length}（${okCount} 成功）`);
+    } else {
+      toast(`批量测试失败（已完成 ${done}/${ids.length}）: ${err.message}`, true);
+    }
   } finally {
+    if (activeBatchTest === state) activeBatchTest = null;
     button.disabled = false;
     button.textContent = old;
   }
@@ -790,9 +824,10 @@ function normalizeVersionTag(value) {
     .replace(/^[vV]/, "");
 }
 
-// pollArmwallUpdate follows a background update task until it reaches a
-// terminal outcome. Success is only reported once /api/state reports the target
-// version; any process that answers with another version is NOT a success.
+// pollArmwallUpdate follows a background update task until the watchdog (or
+// pre-restart worker) writes a terminal state. A running task is never marked
+// completed based on /api/state alone because the watchdog has not finished
+// verifying all services and stability.
 async function pollArmwallUpdate({
   taskID,
   expectedVersion,
@@ -828,31 +863,39 @@ async function pollArmwallUpdate({
       });
       if (state && state.version) {
         lastObservedVersion = state.version;
-        if (normalizeVersionTag(state.version) === expected) {
-          let warning = "";
-          const preActive = (lastTask && lastTask.pre_active_services) || [];
-          if (preActive.includes("armwall-sing-box.service")) {
-            let svc = "";
-            for (let k = 0; k < 10; k++) {
-              try {
-                svc = String(
-                  await request("/api/service/status", { background: true, timeoutMs: 3000 }, true),
-                ).trim();
-              } catch (_) {
-                svc = "";
-              }
-              if (svc !== "activating" && svc !== "") break;
-              await sleep(1000);
-            }
-            if (svc !== "active") {
-              warning = `代理服务当前状态为 ${svc || "未知"}，请检查`;
-            }
-          }
-          return { outcome: "completed", version: state.version, warning, task: lastTask, lastObservedVersion };
-        }
       }
     } catch (_) {
       // Still restarting.
+    }
+    if (lastTask && lastTask.state === "completed") {
+      if (!lastObservedVersion || normalizeVersionTag(lastObservedVersion) === expected) {
+        let warning = "";
+        const preActive = (lastTask && lastTask.pre_active_services) || [];
+        if (preActive.includes("armwall-sing-box.service")) {
+          let svc = "";
+          for (let k = 0; k < 10; k++) {
+            try {
+              svc = String(
+                await request("/api/service/status", { background: true, timeoutMs: 3000 }, true),
+              ).trim();
+            } catch (_) {
+              svc = "";
+            }
+            if (svc !== "activating" && svc !== "") break;
+            await sleep(1000);
+          }
+          if (svc !== "active") {
+            warning = `代理服务当前状态为 ${svc || "未知"}，请检查`;
+          }
+        }
+        return {
+          outcome: "completed",
+          version: lastObservedVersion || lastTask.target_version || expectedVersion,
+          warning,
+          task: lastTask,
+          lastObservedVersion,
+        };
+      }
     }
   }
   return { outcome: "timeout", task: lastTask, lastObservedVersion };
@@ -865,6 +908,10 @@ function renderArmwallUpdateOutcome(result, expectedVersion) {
       out.innerHTML = `<div class="update-summary"><span class="pill ${cls}">${escapeHTML(label)}</span><span>${escapeHTML(msg)}</span></div>`;
     }
   };
+  const bundleNote =
+    result.task && result.task.rollback_bundle_dir
+      ? `（回滚包：${result.task.rollback_bundle_dir}）`
+      : "";
   switch (result.outcome) {
     case "completed":
       set(
@@ -875,13 +922,23 @@ function renderArmwallUpdateOutcome(result, expectedVersion) {
       toast(`ArmWall 已升级至 ${result.version}`, result.warning ? true : "success");
       break;
     case "rolled_back":
-      set("red", "已回滚", (result.task && (result.task.message || result.task.error)) || "更新失败，已回滚到旧版本");
+      set(
+        "red",
+        "已回滚",
+        `${(result.task && (result.task.message || result.task.error)) || "更新失败，已回滚到旧版本"}${
+          result.task && result.task.error && result.task.message ? `：${result.task.error}` : ""
+        }${bundleNote}`,
+      );
       toast("更新失败，已自动回滚到旧版本", true);
       break;
-    case "failed":
-      set("red", "更新失败", (result.task && (result.task.message + (result.task.error ? `：${result.task.error}` : ""))) || "更新失败");
-      toast("更新失败：" + ((result.task && result.task.message) || ""), true);
+    case "failed": {
+      const label = result.task && result.task.stage === "rollback_failed" ? "回滚未完整" : "更新失败";
+      const base = (result.task && result.task.message) || "更新失败";
+      const detail = result.task && result.task.error ? `：${result.task.error}` : "";
+      set("red", label, `${base}${detail}${bundleNote}`);
+      toast(`${label}：${base}`, true);
       break;
+    }
     default:
       set(
         "red",

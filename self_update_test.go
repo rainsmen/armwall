@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"sync/atomic"
@@ -506,4 +507,296 @@ func TestSystemUpdateInstallFailureRollsBackAllFiles(t *testing.T) {
 	if st.Code != http.StatusOK || !strings.Contains(st.Body.String(), "rolled_back") {
 		t.Fatalf("status=%d body=%s", st.Code, st.Body.String())
 	}
+}
+
+func TestUpdateStatusDoesNotPrematurelyCompleteDuringRestart(t *testing.T) {
+	setupSelfUpdateTestEnv(t, nil, nil)
+	version = "0.9.1"
+	task := armwallUpdateTask{
+		TaskID:        "restart-1",
+		State:         updateStateRunning,
+		Stage:         "restarting",
+		TargetVersion: "0.9.1",
+		StartedAt:     time.Now().UTC().Format(time.RFC3339Nano),
+	}
+	armwallUpdateTaskMu.Lock()
+	if err := writeUpdateTaskLocked(task); err != nil {
+		armwallUpdateTaskMu.Unlock()
+		t.Fatal(err)
+	}
+	armwallUpdateTaskMu.Unlock()
+
+	st := callAPIGet(t, "/api/system/update/status?id=restart-1")
+	if st.Code != http.StatusOK {
+		t.Fatalf("status=%d body=%s", st.Code, st.Body.String())
+	}
+	var resp struct {
+		State string            `json:"state"`
+		Stage string            `json:"stage"`
+		Task  armwallUpdateTask `json:"task"`
+	}
+	if err := json.Unmarshal(st.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if resp.State != updateStateRunning || resp.Stage != "restarting" {
+		t.Fatalf("status endpoint must stay running/restarting until watchdog finishes, got %+v", resp)
+	}
+}
+
+func TestUpdateInstallingGuardBlocksMutations(t *testing.T) {
+	setupSelfUpdateTestEnv(t, nil, nil)
+	armwallUpdateInstalling.Store(true)
+	t.Cleanup(func() { armwallUpdateInstalling.Store(false) })
+
+	rec := callAPI(t, "/api/mode", `{"mode":"global"}`)
+	if rec.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for locked mutation during install, got %d %s", rec.Code, rec.Body.String())
+	}
+	recSub := callAPI(t, "/api/subscription/update", `{}`)
+	if recSub.Code != http.StatusConflict {
+		t.Fatalf("expected 409 for unlocked mutating route during install, got %d %s", recSub.Code, recSub.Body.String())
+	}
+	recState := callAPIGet(t, "/api/state")
+	if recState.Code != http.StatusOK {
+		t.Fatalf("GET /api/state should stay allowed during install, got %d", recState.Code)
+	}
+}
+
+func TestWatchdogLaunchFailureTriggersRollback(t *testing.T) {
+	arch := armwallReleaseArch()
+	elfData := append(makeTestELF(arch), []byte("new-armwall-binary")...)
+	tarData := makeTestTarGz(t, map[string]string{
+		"gateway.sh": "#!/bin/sh\necho new\n",
+	})
+	sums := fmt.Sprintf("%s  armwall-linux-%s\n%s  armwall-install-files.tar.gz\n", shaHex(elfData), arch, shaHex(tarData))
+	releases := []githubRelease{{TagName: "v0.9.1", Assets: standardAssetsForArch(arch)}}
+	files := map[string][]byte{
+		"v0.9.1/armwall-linux-" + arch:        elfData,
+		"v0.9.1/armwall-install-files.tar.gz": tarData,
+		"v0.9.1/SHA256SUMS":                   []byte(sums),
+	}
+	_, _, restartCalls := setupSelfUpdateTestEnv(t, releases, files)
+	if err := os.MkdirAll(naiveConfigDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	oldNaive := filepath.Join(naiveConfigDir, "old.json")
+	newNaive := filepath.Join(naiveConfigDir, "added.json")
+	if err := os.WriteFile(oldNaive, []byte(`{"old":true}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	armwallPostInstallHook = func() error {
+		return os.WriteFile(newNaive, []byte(`{"new":true}`), 0600)
+	}
+	armwallLaunchWatchdog = func(armwallUpdateTask, string) error {
+		return fmt.Errorf("systemd-run unavailable")
+	}
+
+	rec := callAPI(t, "/api/system/update/apply", `{"tag":"v0.9.1"}`)
+	if rec.Code != http.StatusAccepted {
+		t.Fatalf("status=%d body=%s", rec.Code, rec.Body.String())
+	}
+	task := waitUpdateTask(t)
+	if task.State != updateStateRolledBack {
+		t.Fatalf("expected rolled_back when watchdog fails, got %+v", task)
+	}
+	if restartCalls.Load() != 0 {
+		t.Fatalf("must not restart unguarded when watchdog launch failed, restarts=%d", restartCalls.Load())
+	}
+	if b, _ := os.ReadFile(armwallBinaryPath); string(b) != "old-armwall-binary" {
+		t.Fatalf("binary not restored: %q", b)
+	}
+	if _, err := os.Stat(newNaive); !os.IsNotExist(err) {
+		t.Fatalf("newly created naive config must be removed: %v", err)
+	}
+	if _, err := os.Stat(oldNaive); err != nil {
+		t.Fatalf("pre-existing naive config must remain: %v", err)
+	}
+}
+
+func runWatchdogScenario(t *testing.T, services []string, mockVersion string, mockMainPID string, failRestart bool, mutateDBAfterInstall bool) (armwallUpdateTask, string, string) {
+	t.Helper()
+	setupSelfUpdateTestEnv(t, nil, nil)
+	dir := t.TempDir()
+	binDir := filepath.Join(dir, "mockbin")
+	if err := os.MkdirAll(binDir, 0755); err != nil {
+		t.Fatal(err)
+	}
+	logFile := filepath.Join(dir, "systemctl.log")
+	if err := os.WriteFile(filepath.Join(binDir, "sleep"), []byte("#!/bin/sh\nexit 0\n"), 0755); err != nil {
+		t.Fatal(err)
+	}
+	failFlag := "0"
+	if failRestart {
+		failFlag = "1"
+	}
+	systemctl := fmt.Sprintf(`#!/bin/sh
+echo "$@" >> %s
+case "$1" in
+  is-active)
+    svc="$3"
+    case "$svc" in
+      armwall.service|armwall-naive.service|armwall-sing-box.service) exit 0 ;;
+      *) exit 1 ;;
+    esac
+    ;;
+  show)
+    printf '%%s\n' %s
+    exit 0
+    ;;
+  daemon-reload)
+    exit 0
+    ;;
+  restart)
+    if [ %s = "1" ] && [ "$2" = "armwall-sing-box.service" ]; then
+      exit 1
+    fi
+    exit 0
+    ;;
+esac
+exit 0
+`, shellQuote(logFile), shellQuote(mockMainPID), shellQuote(failFlag))
+	if err := os.WriteFile(filepath.Join(binDir, "systemctl"), []byte(systemctl), 0755); err != nil {
+		t.Fatal(err)
+	}
+	mockArmwall := fmt.Sprintf("#!/bin/sh\nif [ \"$1\" = \"--version\" ]; then echo %s; fi\n", shellQuote("armwall "+mockVersion))
+	if err := writeAtomicFile(armwallBinaryPath, []byte(mockArmwall), 0755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(naiveConfigDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	oldNaive := filepath.Join(naiveConfigDir, "keep.json")
+	if err := os.WriteFile(oldNaive, []byte(`{"k":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := writeAtomicFile(dbPath, []byte("pre-update-db"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	bundleDir := filepath.Join(armwallSelfBackupDir, "self-update-rollback-wdtest")
+	if err := os.MkdirAll(bundleDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	dbBackup := filepath.Join(bundleDir, "db.sqlite")
+	if err := writeAtomicFile(dbBackup, []byte("pre-update-db"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	snap := updateSnapshot{
+		files: []fileSnapshot{
+			{path: armwallBinaryPath, existed: true, mode: 0755, data: []byte("old-bin")},
+		},
+		naiveManifest: listNaiveManifest(),
+		dbExisted:     true,
+		dbBackupPath:  dbBackup,
+		bundleDir:     bundleDir,
+	}
+	task := armwallUpdateTask{
+		TaskID:            "wdtest",
+		State:             updateStateRunning,
+		Stage:             "restarting",
+		TargetVersion:     "0.9.2",
+		PreActiveServices: services,
+		RollbackBundleDir: bundleDir,
+	}
+	scriptPath, err := stageRollbackBundle(task, snap)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Simulate post-install added naive config and optional concurrent DB write.
+	if err := os.WriteFile(filepath.Join(naiveConfigDir, "extra.json"), []byte(`{"new":1}`), 0600); err != nil {
+		t.Fatal(err)
+	}
+	sum, _, _ := fileSHA256Hex(dbPath)
+	if err := writeAtomicFile(filepath.Join(bundleDir, "post_db.sha256"), []byte(sum+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if mutateDBAfterInstall {
+		if err := os.WriteFile(dbPath, []byte("post-update-user-change"), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	cmd := exec.Command("/bin/sh", scriptPath)
+	cmd.Env = append(os.Environ(), "PATH="+binDir+":"+os.Getenv("PATH"))
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("watchdog.sh failed: %v\n%s", err, out)
+	}
+	data, err := os.ReadFile(armwallUpdateTaskPath)
+	if err != nil {
+		t.Fatalf("watchdog did not write task file: %v", err)
+	}
+	var finalTask armwallUpdateTask
+	if err := json.Unmarshal(data, &finalTask); err != nil {
+		t.Fatalf("invalid task json %q: %v", data, err)
+	}
+	logs, _ := os.ReadFile(logFile)
+	return finalTask, string(logs), bundleDir
+}
+
+func TestWatchdogScriptServiceListsAndHealthChecks(t *testing.T) {
+	newPID := fmt.Sprintf("%d", os.Getpid()+10000)
+	for _, tc := range []struct {
+		name     string
+		services []string
+	}{
+		{"zero_services", nil},
+		{"one_service", []string{"armwall-sing-box.service"}},
+		{"two_services", []string{"armwall-naive.service", "armwall-sing-box.service"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			task, logs, _ := runWatchdogScenario(t, tc.services, "0.9.2", newPID, false, false)
+			if task.State != updateStateCompleted {
+				t.Fatalf("expected completed, got %+v\nlogs:\n%s", task, logs)
+			}
+			if strings.Contains(logs, "'") {
+				t.Fatalf("systemctl received literal single quotes:\n%s", logs)
+			}
+			for _, svc := range tc.services {
+				if !strings.Contains(logs, "is-active --quiet "+svc) {
+					t.Fatalf("expected systemctl check for %s, got:\n%s", svc, logs)
+				}
+			}
+		})
+	}
+
+	// Same PID as updater must trigger clean rollback.
+	t.Run("unchanged_pid_rolls_back", func(t *testing.T) {
+		task, logs, bundleDir := runWatchdogScenario(t, []string{"armwall-sing-box.service"}, "0.9.2", fmt.Sprintf("%d", os.Getpid()), false, true)
+		if task.State != updateStateRolledBack {
+			t.Fatalf("expected rolled_back, got %+v\nlogs:\n%s", task, logs)
+		}
+		if b, _ := os.ReadFile(armwallBinaryPath); string(b) != "old-bin" {
+			t.Fatalf("binary not rolled back: %q", b)
+		}
+		if b, _ := os.ReadFile(dbPath); string(b) != "pre-update-db" {
+			t.Fatalf("db not rolled back: %q", b)
+		}
+		if _, err := os.Stat(filepath.Join(naiveConfigDir, "extra.json")); !os.IsNotExist(err) {
+			t.Fatalf("extra naive config must be removed: %v", err)
+		}
+		preserved := filepath.Join(bundleDir, "post-update-db", filepath.Base(dbPath))
+		if b, err := os.ReadFile(preserved); err != nil || string(b) != "post-update-user-change" {
+			t.Fatalf("expected post-update db preserved at %s, got %q err=%v", preserved, b, err)
+		}
+	})
+
+	// Version mismatch must trigger rollback.
+	t.Run("version_mismatch_rolls_back", func(t *testing.T) {
+		task, _, _ := runWatchdogScenario(t, []string{"armwall-sing-box.service"}, "0.9.1", newPID, false, false)
+		if task.State != updateStateRolledBack {
+			t.Fatalf("expected rolled_back on version mismatch, got %+v", task)
+		}
+	})
+
+	// Partial rollback failure must record failed/rollback_failed with error details.
+	t.Run("partial_rollback_reports_rollback_failed", func(t *testing.T) {
+		task, _, bundleDir := runWatchdogScenario(t, []string{"armwall-sing-box.service"}, "0.9.1", newPID, true, false)
+		if task.State != updateStateFailed || task.Stage != updateStageRollbackFailed {
+			t.Fatalf("expected failed/rollback_failed, got %+v", task)
+		}
+		if !strings.Contains(task.Error, "armwall-sing-box.service") {
+			t.Fatalf("expected failed service in error, got %q", task.Error)
+		}
+		if task.RollbackBundleDir != bundleDir {
+			t.Fatalf("expected bundle dir %q, got %q", bundleDir, task.RollbackBundleDir)
+		}
+	})
 }

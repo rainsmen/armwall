@@ -510,6 +510,7 @@ function closeRowMenu() {
     activeRowMenuTrigger.setAttribute("aria-expanded", "false");
     activeRowMenuTrigger = null;
   }
+  if (typeof flushPendingFailoverBadges === "function") flushPendingFailoverBadges();
 }
 
 function openRowMenu(triggerEl, items = []) {

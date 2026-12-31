@@ -322,6 +322,87 @@ func isDNSHostname(value string) bool {
 	return true
 }
 
+const (
+	maxStoreNodes          = 10000
+	maxStoreSubscriptions  = 1000
+	maxStoreStrategyGroups = 1000
+	maxStoreACLRules       = 1000
+)
+
+func validateStoreLimits(s Store) error {
+	if len(s.Nodes) > maxStoreNodes {
+		return fmt.Errorf("too many nodes (max %d)", maxStoreNodes)
+	}
+	if len(s.Subscriptions) > maxStoreSubscriptions {
+		return fmt.Errorf("too many subscriptions (max %d)", maxStoreSubscriptions)
+	}
+	if len(s.StrategyGroups) > maxStoreStrategyGroups {
+		return fmt.Errorf("too many strategy groups (max %d)", maxStoreStrategyGroups)
+	}
+	if len(s.ACLRules) > maxStoreACLRules {
+		return fmt.Errorf("too many ACL rules (max %d)", maxStoreACLRules)
+	}
+	return nil
+}
+
+type subscriptionValidationError struct {
+	msg string
+}
+
+func (e *subscriptionValidationError) Error() string { return e.msg }
+
+func validateSubscriptionNodes(nodes []Node) error {
+	var invalid []string
+	total := 0
+	for i := range nodes {
+		if err := validateNode(&nodes[i]); err != nil {
+			total++
+			if len(invalid) < 5 {
+				label := strings.TrimSpace(nodes[i].Name)
+				if label == "" {
+					label = strings.TrimSpace(nodes[i].Server)
+				}
+				if label == "" {
+					label = fmt.Sprintf("#%d", i+1)
+				}
+				invalid = append(invalid, fmt.Sprintf("%s: %v", label, err))
+			}
+		}
+	}
+	if total == 0 {
+		return nil
+	}
+	summary := strings.Join(invalid, "; ")
+	if total > len(invalid) {
+		summary = fmt.Sprintf("%s; ... (共 %d 个无效节点)", summary, total)
+	}
+	return &subscriptionValidationError{msg: "subscription contains invalid nodes: " + summary}
+}
+
+func enabledNodeSet(s Store) map[string]bool {
+	enabled := make(map[string]bool, len(s.Nodes))
+	for _, node := range s.Nodes {
+		if node.Enabled {
+			enabled[node.ID] = true
+		}
+	}
+	return enabled
+}
+
+func groupMeetsMinSize(group StrategyGroup, enabledNodes map[string]bool) bool {
+	seen := map[string]bool{}
+	for _, id := range group.NodeIDs {
+		if enabledNodes[id] {
+			seen[id] = true
+		}
+	}
+	t := strings.ToLower(strings.TrimSpace(group.Type))
+	if t == "selector" {
+		return len(seen) >= 1
+	}
+	return len(seen) >= 2
+}
+
 func validateStrategyGroup(group *StrategyGroup, s Store) error {
 	group.Name = strings.TrimSpace(group.Name)
 	group.Type = strings.ToLower(strings.TrimSpace(group.Type))
@@ -334,17 +415,19 @@ func validateStrategyGroup(group *StrategyGroup, s Store) error {
 	if group.ID == failoverOutboundTag {
 		return fmt.Errorf("reserved strategy id")
 	}
-	existing := make(map[string]bool, len(s.Nodes))
+	enabled := make(map[string]bool, len(s.Nodes))
 	for _, node := range s.Nodes {
-		existing[node.ID] = true
 		if node.ID == group.ID {
 			return fmt.Errorf("strategy id conflicts with node")
+		}
+		if node.Enabled {
+			enabled[node.ID] = true
 		}
 	}
 	seen := map[string]bool{}
 	members := group.NodeIDs[:0]
 	for _, id := range group.NodeIDs {
-		if existing[id] && !seen[id] {
+		if enabled[id] && !seen[id] {
 			members = append(members, id)
 			seen[id] = true
 		}
@@ -352,10 +435,10 @@ func validateStrategyGroup(group *StrategyGroup, s Store) error {
 	group.NodeIDs = members
 	if !group.Disabled {
 		if len(group.NodeIDs) == 0 {
-			return fmt.Errorf("strategy requires at least one node")
+			return fmt.Errorf("strategy requires at least one enabled node")
 		}
 		if group.Type != "selector" && len(group.NodeIDs) < 2 {
-			return fmt.Errorf("automatic strategy requires at least two nodes")
+			return fmt.Errorf("automatic strategy requires at least two enabled nodes")
 		}
 	}
 	if !seen[group.Selected] {
@@ -385,12 +468,13 @@ func validateStrategyGroup(group *StrategyGroup, s Store) error {
 }
 
 func validOutboundTags(s Store) map[string]bool {
+	enabledNodes := enabledNodeSet(s)
 	valid := map[string]bool{"direct": true, "block": true}
-	for _, node := range s.Nodes {
-		valid[node.ID] = true
+	for id := range enabledNodes {
+		valid[id] = true
 	}
 	for _, group := range s.StrategyGroups {
-		if !group.Disabled {
+		if !group.Disabled && groupMeetsMinSize(group, enabledNodes) {
 			valid[group.ID] = true
 		}
 	}
@@ -715,30 +799,25 @@ func manualMutationConflict(after Store) error {
 	if after.Failover.Enabled && countEffectiveFailoverBackups(after.Failover, after) == 0 {
 		return fmt.Errorf("would leave failover enabled without any usable backup node; update failover settings first")
 	}
-	existing := make(map[string]bool, len(after.Nodes))
-	for _, n := range after.Nodes {
-		existing[n.ID] = true
-	}
+	enabledNodes := enabledNodeSet(after)
 	for _, group := range after.StrategyGroups {
 		if group.Disabled {
 			continue
 		}
-		members := 0
-		seen := map[string]bool{}
-		for _, id := range group.NodeIDs {
-			if existing[id] && !seen[id] {
-				seen[id] = true
-				members++
-			}
-		}
-		if members == 0 || (group.Type != "selector" && members < 2) {
-			return fmt.Errorf("would leave strategy %q with too few nodes; edit or delete the strategy first", group.Name)
+		if !groupMeetsMinSize(group, enabledNodes) {
+			return fmt.Errorf("would leave strategy %q with too few enabled nodes; edit or delete the strategy first", group.Name)
 		}
 	}
 	valid := validOutboundTags(after)
+	if after.TCPOutbound != "" && after.TCPOutbound != "direct" && !valid[after.TCPOutbound] {
+		return fmt.Errorf("would break TCP outbound %q; update routing settings first", after.TCPOutbound)
+	}
+	if after.UDPOutbound != "" && after.UDPOutbound != "same" && after.UDPOutbound != "direct" && !valid[after.UDPOutbound] {
+		return fmt.Errorf("would break UDP outbound %q; update routing settings first", after.UDPOutbound)
+	}
 	for _, rule := range after.ACLRules {
 		if rule.Enabled && !valid[rule.Outbound] {
-			return fmt.Errorf("would break enabled ACL rule %q (outbound removed); edit or disable the rule first", rule.Name)
+			return fmt.Errorf("would break enabled ACL rule %q (outbound removed or disabled); edit or disable the rule first", rule.Name)
 		}
 	}
 	return nil

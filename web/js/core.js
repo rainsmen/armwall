@@ -102,7 +102,7 @@ function promptToken() {
 // request sends an authenticated API call. options.background marks polling
 // calls: they never open the token prompt.
 async function request(path, options = {}, text = false, retry = true) {
-  const { background = false, timeoutMs = 30000, ...fetchOptions } = options;
+  const { background = false, timeoutMs = 30000, signal: externalSignal, ...fetchOptions } = options;
   const headers = new Headers(fetchOptions.headers || {});
   const sentToken = token;
   if (sentToken) headers.set("Authorization", `Bearer ${sentToken}`);
@@ -115,7 +115,16 @@ async function request(path, options = {}, text = false, retry = true) {
     fetchOptions.body = JSON.stringify(fetchOptions.body);
   }
   const controller = new AbortController();
-  const timeoutId = setTimeout(() => controller.abort(), timeoutMs);
+  let timedOut = false;
+  const timeoutId = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, timeoutMs);
+  const onExternalAbort = () => controller.abort();
+  if (externalSignal) {
+    if (externalSignal.aborted) controller.abort();
+    else externalSignal.addEventListener("abort", onExternalAbort, { once: true });
+  }
   let response;
   try {
     response = await fetch(path, {
@@ -125,11 +134,17 @@ async function request(path, options = {}, text = false, retry = true) {
     });
   } catch (err) {
     if (err.name === "AbortError") {
+      if (externalSignal?.aborted && !timedOut) {
+        const cancelled = new Error("请求已取消");
+        cancelled.name = "AbortError";
+        throw cancelled;
+      }
       throw new Error("请求超时，请检查网络或稍后重试");
     }
     throw err;
   } finally {
     clearTimeout(timeoutId);
+    if (externalSignal) externalSignal.removeEventListener("abort", onExternalAbort);
   }
   if (response.status === 401) {
     if (background) {

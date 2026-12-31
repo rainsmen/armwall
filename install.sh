@@ -148,6 +148,18 @@ if ! command -v sing-box >/dev/null 2>&1; then
     ARMWALL_PROXY_PORT="${ARMWALL_PROXY_PORT:-11080}" /usr/local/bin/armwall-update-core sing-box latest || echo "sing-box installation failed; retry from the Web UI" >&2
   fi
 fi
+mkdir -p /usr/share/armwall/rules /var/lib/armwall/rules
+if [ -d "$SRC_DIR/rules" ]; then
+  cp "$SRC_DIR"/rules/*.srs /usr/share/armwall/rules/ 2>/dev/null || true
+  for r in "$SRC_DIR"/rules/*.srs; do
+    [ -f "$r" ] || continue
+    fname=$(basename "$r")
+    if [ ! -s "/var/lib/armwall/rules/$fname" ]; then
+      cp "$r" "/var/lib/armwall/rules/$fname"
+    fi
+  done
+  chmod 0640 /var/lib/armwall/rules/*.srs 2>/dev/null || true
+fi
 ARMWALL_CHECK_WEB_ACCESS=$(env_value ARMWALL_WEB_ACCESS)
 ARMWALL_CHECK_LISTEN=$(env_value ARMWALL_LISTEN)
 ARMWALL_CHECK_ALLOWED_CIDRS=$(env_value ARMWALL_WEB_ALLOWED_CIDRS)
@@ -169,18 +181,6 @@ systemctl restart armwall-naive.service
 if command -v sing-box >/dev/null 2>&1; then
   systemctl enable armwall-sing-box.service
   systemctl restart armwall-sing-box.service
-fi
-mkdir -p /usr/share/armwall/rules /var/lib/armwall/rules
-if [ -d "$SRC_DIR/rules" ]; then
-  cp "$SRC_DIR"/rules/*.srs /usr/share/armwall/rules/ 2>/dev/null || true
-  for r in "$SRC_DIR"/rules/*.srs; do
-    [ -f "$r" ] || continue
-    fname=$(basename "$r")
-    if [ ! -f "/var/lib/armwall/rules/$fname" ]; then
-      cp "$r" "/var/lib/armwall/rules/$fname"
-    fi
-  done
-  chmod 0640 /var/lib/armwall/rules/*.srs 2>/dev/null || true
 fi
 ARMWALL_RULE_BOOTSTRAP_FAILED=0
 if ! /usr/local/bin/armwall --bootstrap-rules; then

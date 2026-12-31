@@ -248,7 +248,7 @@ function renderNodes() {
       return `<tr data-node-id="${escapeHTML(node.id)}">
       <td class="drag-col col-drag">${handle}</td>
       <td class="col-check"><input class="node-check" type="checkbox" value="${escapeHTML(node.id)}"${checked} aria-label="选择 ${escapeHTML(node.name || "节点")}"></td>
-      <td class="col-name" title="ID: ${escapeHTML(node.id)}"><div class="node-title">${escapeHTML(node.name || "未命名")} ${selected} ${backupBadge} ${detourBadge}</div><div class="node-meta-sub">${escapeHTML(metaSub)}</div></td>
+      <td class="col-name" title="ID: ${escapeHTML(node.id)}"><div class="node-title">${escapeHTML(node.name || "未命名")} <span class="node-failover-slot" data-node-id="${escapeHTML(node.id)}">${selected} ${backupBadge}</span> ${detourBadge}</div><div class="node-meta-sub">${escapeHTML(metaSub)}</div></td>
       <td class="col-proto"><span class="pill">${escapeHTML(node.type || "-")}</span></td>
       <td class="col-group"><div>${escapeHTML(group)}</div><div class="node-server">${escapeHTML(source?.name || "手动节点")}</div></td>
       <td class="col-server"><div>${escapeHTML(node.server || "-")}</div><div class="node-server">端口 ${escapeHTML(node.port || "-")}</div></td>
@@ -644,6 +644,10 @@ function renderFailoverStatus() {
       banner.hidden = false;
       banner.className = "failover-banner";
       banner.innerHTML = `<span><strong>代理服务已停止：</strong>故障转移监控暂停，服务启动后将自动恢复探测。</span>`;
+    } else if (st.desired_node_id && st.desired_node_id !== st.active_node_id) {
+      banner.hidden = false;
+      banner.className = "failover-banner danger";
+      banner.innerHTML = `<span><strong>故障转移切换未生效：</strong>目标节点为「${escapeHTML(nodeLabelByID(st.desired_node_id))}」，但实际流量仍停留在「${escapeHTML(nodeLabelByID(st.active_node_id))}」${st.last_error ? `（${escapeHTML(st.last_error)}）` : ""}</span>`;
     } else if (st.state === "all_down") {
       banner.hidden = false;
       banner.className = "failover-banner danger";
@@ -674,11 +678,80 @@ function renderFailoverStatus() {
   }
 }
 
+let lastFailoverBadgeKey = "";
+let pendingFailoverBadgeUpdate = false;
+
+function failoverBadgeSignature() {
+  const fo = appState.failover || {};
+  const rt = failoverRuntime || {};
+  return JSON.stringify([
+    appState.selected_node || "",
+    Boolean(fo.enabled),
+    fo.backup_node_ids || [],
+    Boolean(rt.managing),
+    rt.primary_node_id || "",
+    rt.active_node_id || "",
+    rt.desired_node_id || "",
+    rt.state || "",
+  ]);
+}
+
+function updateNodeFailoverBadges() {
+  const slots = document.querySelectorAll(".node-failover-slot[data-node-id]");
+  if (!slots.length) return;
+  const failoverBackupOrder = new Map(
+    (appState.failover?.backup_node_ids || []).map((id, index) => [id, index + 1]),
+  );
+  const failoverEnabled = Boolean(appState.failover?.enabled);
+  slots.forEach((slot) => {
+    const id = slot.dataset.nodeId;
+    const backupRank = failoverBackupOrder.get(id) || 0;
+    const failoverActiveBackup =
+      failoverRuntime?.managing &&
+      failoverRuntime.active_node_id &&
+      failoverRuntime.active_node_id !== failoverRuntime.primary_node_id &&
+      id === failoverRuntime.active_node_id;
+    const selected =
+      id === appState.selected_node
+        ? '<span class="pill green">当前</span>'
+        : failoverActiveBackup
+          ? `<span class="pill yellow">${backupRank > 0 ? `当前(备用 ${backupRank})` : "当前(备用)"}</span>`
+          : "";
+    const backupTitle = failoverEnabled
+      ? `故障转移第 ${backupRank} 顺位备用节点`
+      : `故障转移第 ${backupRank} 顺位备用节点（故障转移未启用）`;
+    const backupBadge =
+      backupRank > 0 && !failoverActiveBackup
+        ? `<span class="pill blue" title="${backupTitle}">备用 ${backupRank}</span>`
+        : "";
+    slot.innerHTML = `${selected} ${backupBadge}`;
+  });
+}
+
+function flushPendingFailoverBadges() {
+  if (!pendingFailoverBadgeUpdate) return;
+  pendingFailoverBadgeUpdate = false;
+  lastFailoverBadgeKey = failoverBadgeSignature();
+  if (activeViewID() === "nodes") updateNodeFailoverBadges();
+}
+
 async function loadFailoverStatus(background = false) {
   try {
     failoverRuntime = await request("/api/failover/status", { background });
     renderFailoverStatus();
-    if (activeViewID() === "nodes") renderNodes();
+    if (activeViewID() === "nodes") {
+      const sig = failoverBadgeSignature();
+      if (sig === lastFailoverBadgeKey) return;
+      const busyUI =
+        (typeof nodeDrag !== "undefined" && (nodeDrag.row || nodeDrag.pending)) ||
+        ($("rowActionMenu") && !$("rowActionMenu").hidden);
+      if (busyUI) {
+        pendingFailoverBadgeUpdate = true;
+        return;
+      }
+      lastFailoverBadgeKey = sig;
+      updateNodeFailoverBadges();
+    }
   } catch (error) {
     if (!background) toast(error.message, true);
   }

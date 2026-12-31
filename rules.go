@@ -22,7 +22,7 @@ var ruleURLs = map[string]string{
 }
 
 func ruleSet(tag string) map[string]any {
-	path := "/var/lib/armwall/rules/" + tag + ".srs"
+	path := filepath.Join(ruleDataDir, tag+".srs")
 	if _, err := os.Stat(path); err == nil {
 		return map[string]any{"type": "local", "tag": tag, "format": "binary", "path": path}
 	}
@@ -209,12 +209,16 @@ func bootstrapRules() (int, error) {
 		}
 		now := time.Now()
 		var fetched []string
+		validatedLocal := false
 		for tag, setting := range s.RuleSettings {
 			if _, ok := ruleURLs[tag]; !ok {
 				continue
 			}
 			path := filepath.Join(ruleDataDir, tag+".srs")
 			if body, readErr := os.ReadFile(path); readErr == nil && validateSRS(body) == nil {
+				if setting.LastUpdated.IsZero() {
+					validatedLocal = true
+				}
 				setting.LastUpdated = now
 				s.RuleSettings[tag] = setting
 			}
@@ -238,7 +242,16 @@ func bootstrapRules() (int, error) {
 		if count == 0 && updateErr != nil {
 			return updateErr
 		}
-		if count == 0 {
+		configHasRemote := false
+		if cfgBytes, readErr := os.ReadFile(configPath); readErr == nil {
+			if bytes.Contains(cfgBytes, []byte(`"type": "remote"`)) || bytes.Contains(cfgBytes, []byte(`"type":"remote"`)) {
+				configHasRemote = true
+			}
+		} else if os.IsNotExist(readErr) {
+			configHasRemote = true
+		}
+		rulesChanged := count > 0
+		if !rulesChanged && !configHasRemote && !validatedLocal {
 			return nil
 		}
 		if err := withStoreFileLock(func() error {
@@ -250,6 +263,9 @@ func bootstrapRules() (int, error) {
 				if setting.LastUpdated.Equal(now) {
 					current.RuleSettings[tag] = setting
 				}
+			}
+			if !rulesChanged {
+				return persistStore(current, proxyRunningFn())
 			}
 			return persistStoreWithRuleRollback(current, proxyRunningFn(), true, func() error { return restoreRuleBackups(fetched) })
 		}); err != nil {

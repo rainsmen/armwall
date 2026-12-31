@@ -350,6 +350,107 @@ func TestReplaceSubscriptionNodesKeepsPosition(t *testing.T) {
 	if len(got) != 5 || got[4].ID != "b1" {
 		t.Fatalf("new subscription should append: %+v", got)
 	}
+
+	// Manual drag reorder: a2 moved after m2 and b1 interleaved between a1 and a2.
+	interleaved := []Node{
+		{ID: "a1", SubscriptionID: "a", Name: "old-a1"},
+		{ID: "m1"},
+		{ID: "b1", SubscriptionID: "b"},
+		{ID: "m2"},
+		{ID: "a2", SubscriptionID: "a", Name: "old-a2"},
+	}
+	fresh := []Node{
+		{ID: "a2", SubscriptionID: "a", Name: "new-a2"},
+		{ID: "a1", SubscriptionID: "a", Name: "new-a1"},
+		{ID: "a3", SubscriptionID: "a", Name: "new-a3"},
+	}
+	got = replaceSubscriptionNodes(interleaved, "a", fresh)
+	ids = ids[:0]
+	for _, n := range got {
+		ids = append(ids, n.ID)
+	}
+	// Surviving nodes stay in their manual slots; new node a3 inserts after last surviving node (a2).
+	if strings.Join(ids, ",") != "a1,m1,b1,m2,a2,a3" {
+		t.Fatalf("manual order must be preserved, got %v", ids)
+	}
+	if got[0].Name != "new-a1" || got[4].Name != "new-a2" {
+		t.Fatalf("surviving nodes must receive updated fields: %+v", got)
+	}
+}
+
+func TestSubscriptionValidationRejectsInvalidNodesPreservingExisting(t *testing.T) {
+	setupAPITest(t, Store{
+		Mode:      "global",
+		ProxyPort: 11080,
+		Subscriptions: []Subscription{
+			{ID: "sub-1", Name: "Sub1", URL: "https://sub1.example/list", UpdateHours: 6, Enabled: true},
+		},
+		Nodes: []Node{
+			{ID: "old-1", Name: "Old1", SubscriptionID: "sub-1", Type: "shadowsocks", Server: "1.2.3.4", Port: 8388, Method: "aes-128-gcm", Password: "pw", Enabled: true},
+		},
+	})
+	oldFetch := fetchSubscriptionFn
+	t.Cleanup(func() { fetchSubscriptionFn = oldFetch })
+
+	// Real fetchSubscription validates nodes and returns *subscriptionValidationError.
+	badNodes := []Node{{ID: "bad-1", Name: "Broken", Type: "shadowsocks", Server: "", Port: 99999, Enabled: true}}
+	if err := validateSubscriptionNodes(badNodes); err == nil {
+		t.Fatal("expected invalid subscription node to fail validation")
+	}
+	fetchSubscriptionFn = func(_ context.Context, _ string) ([]Node, error) {
+		return nil, validateSubscriptionNodes(badNodes)
+	}
+
+	recOne := callAPI(t, "/api/subscription/update-one", `{"id":"sub-1"}`)
+	if recOne.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid update-one, got %d %s", recOne.Code, recOne.Body.String())
+	}
+	recAdd := callAPI(t, "/api/subscription", `{"url":"https://sub2.example/list","name":"Sub2"}`)
+	if recAdd.Code != http.StatusUnprocessableEntity {
+		t.Fatalf("expected 422 on invalid subscription add, got %d %s", recAdd.Code, recAdd.Body.String())
+	}
+	got := load()
+	if len(got.Nodes) != 1 || got.Nodes[0].ID != "old-1" {
+		t.Fatalf("existing node must stay intact after invalid refresh: %+v", got.Nodes)
+	}
+}
+
+func TestSubscriptionBatchRefreshPartialReturns207(t *testing.T) {
+	setupAPITest(t, Store{
+		Mode:      "global",
+		ProxyPort: 11080,
+		Subscriptions: []Subscription{
+			{ID: "sub-ok", Name: "GoodSub", URL: "https://ok.example/list", UpdateHours: 6, Enabled: true},
+			{ID: "sub-fail", Name: "BadSub", URL: "https://bad.example/list", UpdateHours: 6, Enabled: true},
+		},
+	})
+	oldFetch := fetchSubscriptionFn
+	t.Cleanup(func() { fetchSubscriptionFn = oldFetch })
+	fetchSubscriptionFn = func(_ context.Context, u string) ([]Node, error) {
+		if strings.Contains(u, "ok.example") {
+			return []Node{{Name: "OKNode", Type: "shadowsocks", Server: "1.2.3.4", Port: 8388, Method: "aes-128-gcm", Password: "pw", Enabled: true}}, nil
+		}
+		return nil, validateSubscriptionNodes([]Node{{Name: "BadNode", Type: "shadowsocks", Server: "1.2.3.4", Port: 0, Enabled: true}})
+	}
+
+	rec := callAPI(t, "/api/subscription/update", `{}`)
+	if rec.Code != http.StatusMultiStatus {
+		t.Fatalf("expected 207 Multi-Status on partial refresh, got %d %s", rec.Code, rec.Body.String())
+	}
+	var resp struct {
+		Partial bool                       `json:"partial"`
+		Summary SubscriptionRefreshSummary `json:"summary"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &resp); err != nil {
+		t.Fatal(err)
+	}
+	if !resp.Partial || !resp.Summary.Committed || resp.Summary.Succeeded != 1 || resp.Summary.Failed != 1 {
+		t.Fatalf("unexpected partial summary: %+v", resp)
+	}
+	got := load()
+	if len(got.Nodes) != 1 || got.Nodes[0].Name != "OKNode" {
+		t.Fatalf("succeeded subscription must be committed, got %+v", got.Nodes)
+	}
 }
 
 func TestShareLinkImportKeepsNaiveRelaySNIAndDropsInsecure(t *testing.T) {

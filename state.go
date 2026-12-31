@@ -246,6 +246,21 @@ func persistStoreWithRuleChange(next Store, reload, rulesChanged bool) error {
 	return persistStoreWithRuleRollback(next, reload, rulesChanged, nil)
 }
 
+func runtimeConfigsExist(s Store) bool {
+	if _, err := os.Stat(configPath); err != nil {
+		return false
+	}
+	if _, err := os.Stat(macACLPath); err != nil {
+		return false
+	}
+	if len(naiveBindings(s)) > 0 {
+		if _, err := os.Stat(naiveConfigDir); err != nil {
+			return false
+		}
+	}
+	return true
+}
+
 // persistStoreWithRuleRollback is persistStoreWithRuleChange plus a hook that
 // restores the replaced rule-set files. The hook runs (once) BEFORE any
 // rollback reload so the restarted sing-box loads the old rule files.
@@ -272,6 +287,11 @@ func persistStoreWithRuleRollback(next Store, reload, rulesChanged bool, rollbac
 	wasRunning := proxyRunningFn()
 	previousProxyPort := getProxyPort()
 	normalizeStore(&next)
+	if err := validateStoreLimits(next); err != nil {
+		setProxyPort(previousProxyPort)
+		doRollbackRules()
+		return wrap(err)
+	}
 	if next.ProxyPort <= 0 {
 		next.ProxyPort = previousProxyPort
 	}
@@ -298,16 +318,22 @@ func persistStoreWithRuleRollback(next Store, reload, rulesChanged bool, rollbac
 	naiveChanged := !bytes.Equal(prevNaive, nextNaive)
 	configChanged := singBoxChanged || naiveChanged
 
-	if err := writeConfig(next); err != nil {
-		setProxyPort(previousProxyPort)
-		doRollbackRules()
-		return wrap(err)
+	wroteConfig := false
+	if configChanged || !runtimeConfigsExist(next) {
+		if err := writeConfig(next); err != nil {
+			setProxyPort(previousProxyPort)
+			doRollbackRules()
+			return wrap(err)
+		}
+		wroteConfig = true
 	}
-	if err := save(next); err != nil {
+	if err := saveStoreDiff(previous, next); err != nil {
 		setProxyPort(previousProxyPort)
 		doRollbackRules()
-		if rErr := writeConfig(previous); rErr != nil {
-			return fmt.Errorf("save store: %w (restore config failed: %v)", err, rErr)
+		if wroteConfig {
+			if rErr := writeConfig(previous); rErr != nil {
+				return fmt.Errorf("save store: %w (restore config failed: %v)", err, rErr)
+			}
 		}
 		return err
 	}

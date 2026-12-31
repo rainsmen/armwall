@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"crypto/rand"
+	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -12,6 +13,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -24,8 +27,11 @@ const (
 	updateStateFailed     = "failed"
 	updateStateRolledBack = "rolled_back"
 
+	updateStageRollbackFailed = "rollback_failed"
+
 	updateTaskStaleAfter = 30 * time.Minute
 	updateTaskTimeout    = 15 * time.Minute
+	keepRollbackBundles  = 3
 )
 
 var (
@@ -35,6 +41,7 @@ var (
 	errUpdateTaskActive      = errors.New("已有更新任务正在进行")
 	armwallUpdateTaskMu      sync.Mutex
 	armwallUpdateWorkerCount atomic.Int32
+	armwallUpdateInstalling  atomic.Bool
 )
 
 type armwallUpdateTask struct {
@@ -48,6 +55,7 @@ type armwallUpdateTask struct {
 	Tag               string   `json:"tag"`
 	Prerelease        bool     `json:"prerelease"`
 	PreActiveServices []string `json:"pre_active_services,omitempty"`
+	RollbackBundleDir string   `json:"rollback_bundle_dir,omitempty"`
 	StartedAt         string   `json:"started_at"`
 	UpdatedAt         string   `json:"updated_at"`
 }
@@ -173,15 +181,9 @@ func apiSystemUpdateStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	armwallUpdateTaskMu.Lock()
 	task, ok := readUpdateTaskLocked()
-	if ok && task.State == updateStateRunning {
-		if armwallUpdateWorkerCount.Load() == 0 && task.Stage != "restarting" {
-			task.State, task.Stage, task.Error = updateStateFailed, updateStateFailed, "更新任务被中断"
-			_ = writeUpdateTaskLocked(task)
-		} else if task.Stage == "restarting" && normalizeVersionTag(version) == task.TargetVersion {
-			// The restarted process is the target version: the update is done.
-			task.State, task.Stage, task.Message = updateStateCompleted, updateStateCompleted, "更新完成"
-			_ = writeUpdateTaskLocked(task)
-		}
+	if ok && task.State == updateStateRunning && armwallUpdateWorkerCount.Load() == 0 && task.Stage != "restarting" {
+		task.State, task.Stage, task.Error = updateStateFailed, updateStateFailed, "更新任务被中断"
+		_ = writeUpdateTaskLocked(task)
 	}
 	armwallUpdateTaskMu.Unlock()
 	if want := r.URL.Query().Get("id"); ok && want != "" && want != task.TaskID {
@@ -288,31 +290,166 @@ func defaultArmwallRollbackPost() error {
 	return nil
 }
 
-// applyUpdateTransaction installs support files and the binary; on any error it
-// restores every touched file and reloads systemd.
-func applyUpdateTransaction(tarFiles []stagedTarFile, binData []byte, snaps []fileSnapshot) (err error) {
-	defer func() {
-		if err == nil {
-			return
-		}
-		if rErr := restoreFileSnapshots(snaps); rErr != nil {
-			err = fmt.Errorf("%w (rollback failed: %v)", err, rErr)
-			return
-		}
-		if pErr := armwallRollbackPostHook(); pErr != nil {
-			err = fmt.Errorf("%w (rollback daemon-reload failed: %v)", err, pErr)
-		}
-	}()
-	if err = installExtractedFiles(tarFiles); err != nil {
-		return fmt.Errorf("更新配套文件失败: %w", err)
+type updateSnapshot struct {
+	files         []fileSnapshot
+	naiveManifest []string
+	dbExisted     bool
+	dbBackupPath  string
+	bundleDir     string
+}
+
+func listNaiveManifest() []string {
+	entries, err := os.ReadDir(naiveConfigDir)
+	if err != nil {
+		return nil
 	}
-	if err = writeAtomicFile(armwallBinaryPath, binData, 0755); err != nil {
-		return fmt.Errorf("写入主程序失败: %w", err)
+	var names []string
+	for _, e := range entries {
+		if e.Type().IsRegular() {
+			names = append(names, e.Name())
+		}
 	}
-	if err = armwallPostInstallHook(); err != nil {
-		return fmt.Errorf("应用更新配套配置失败: %w", err)
+	sort.Strings(names)
+	return names
+}
+
+func removeExtraNaiveConfigs(manifest []string) error {
+	entries, err := os.ReadDir(naiveConfigDir)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return fmt.Errorf("read naive dir: %w", err)
+	}
+	allowed := make(map[string]bool, len(manifest))
+	for _, name := range manifest {
+		allowed[name] = true
+	}
+	var errs []string
+	for _, e := range entries {
+		if !e.Type().IsRegular() {
+			continue
+		}
+		if !allowed[e.Name()] {
+			if err := os.Remove(filepath.Join(naiveConfigDir, e.Name())); err != nil && !os.IsNotExist(err) {
+				errs = append(errs, fmt.Sprintf("remove naive %s: %v", e.Name(), err))
+			}
+		}
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
 	}
 	return nil
+}
+
+func pruneRollbackBundles(keepDir string, keepCount int) {
+	if keepCount < 1 {
+		keepCount = 1
+	}
+	entries, err := os.ReadDir(armwallSelfBackupDir)
+	if err != nil {
+		return
+	}
+	type bundleEntry struct {
+		path    string
+		modTime time.Time
+	}
+	var list []bundleEntry
+	for _, e := range entries {
+		if !e.IsDir() || !strings.HasPrefix(e.Name(), "self-update-rollback-") {
+			continue
+		}
+		full := filepath.Join(armwallSelfBackupDir, e.Name())
+		if filepath.Clean(full) == filepath.Clean(keepDir) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		list = append(list, bundleEntry{path: full, modTime: info.ModTime()})
+	}
+	sort.Slice(list, func(i, j int) bool {
+		return list[i].modTime.After(list[j].modTime)
+	})
+	allowedOthers := keepCount - 1
+	for i := allowedOthers; i < len(list); i++ {
+		_ = os.RemoveAll(list[i].path)
+	}
+}
+
+func fileSHA256Hex(path string) (string, bool, error) {
+	data, err := os.ReadFile(path)
+	if os.IsNotExist(err) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	sum := sha256.Sum256(data)
+	return hex.EncodeToString(sum[:]), true, nil
+}
+
+func recordPostUpdateDBChecksum(bundleDir string) error {
+	if err := withStoreFileLock(func() error {
+		return checkpointSQLiteDB()
+	}); err != nil {
+		return err
+	}
+	sum, exists, err := fileSHA256Hex(dbPath)
+	if err != nil {
+		return err
+	}
+	if !exists {
+		return nil
+	}
+	return writeAtomicFile(filepath.Join(bundleDir, "post_db.sha256"), []byte(sum+"\n"), 0600)
+}
+
+func rollbackInstall(snap updateSnapshot) error {
+	var errs []string
+	if err := restoreFileSnapshots(snap.files); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if err := removeExtraNaiveConfigs(snap.naiveManifest); err != nil {
+		errs = append(errs, err.Error())
+	}
+	if snap.bundleDir != "" {
+		if err := withStoreFileLock(func() error {
+			return restoreSQLiteDB(snap.dbBackupPath, snap.dbExisted)
+		}); err != nil {
+			errs = append(errs, err.Error())
+		}
+	}
+	if err := armwallRollbackPostHook(); err != nil {
+		errs = append(errs, "daemon-reload: "+err.Error())
+	}
+	if len(errs) > 0 {
+		return errors.New(strings.Join(errs, "; "))
+	}
+	return nil
+}
+
+// applyUpdateTransaction installs support files and the binary; on any error it
+// performs a full rollback (files, newly created naive configs, SQLite DB, and
+// daemon-reload) and returns installErr and rollbackErr separately.
+func applyUpdateTransaction(tarFiles []stagedTarFile, binData []byte, snap updateSnapshot) (installErr error, rollbackErr error) {
+	defer func() {
+		if installErr == nil {
+			return
+		}
+		rollbackErr = rollbackInstall(snap)
+	}()
+	if err := installExtractedFiles(tarFiles); err != nil {
+		return fmt.Errorf("更新配套文件失败: %w", err), nil
+	}
+	if err := writeAtomicFile(armwallBinaryPath, binData, 0755); err != nil {
+		return fmt.Errorf("写入主程序失败: %w", err), nil
+	}
+	if err := armwallPostInstallHook(); err != nil {
+		return fmt.Errorf("应用更新配套配置失败: %w", err), nil
+	}
+	return nil, nil
 }
 
 // ---- restart watchdog ------------------------------------------------------
@@ -321,16 +458,19 @@ func shellQuote(s string) string {
 	return "'" + strings.ReplaceAll(s, "'", `'\''`) + "'"
 }
 
-// stageRollbackBundle writes the pre-update files, a manifest and the task
-// documents a detached watchdog needs to roll back after a failed restart.
-func stageRollbackBundle(task armwallUpdateTask, snaps []fileSnapshot) (string, error) {
-	dir := filepath.Join(armwallSelfBackupDir, "self-update-rollback")
-	_ = os.RemoveAll(dir)
+// stageRollbackBundle writes the pre-update files, naive manifest, SQLite
+// backup marker, raw services list, task documents, and detached watchdog.sh
+// into a per-task directory BEFORE install mutates any file.
+func stageRollbackBundle(task armwallUpdateTask, snap updateSnapshot) (string, error) {
+	dir := snap.bundleDir
+	if dir == "" {
+		dir = filepath.Join(armwallSelfBackupDir, "self-update-rollback-"+task.TaskID)
+	}
 	if err := os.MkdirAll(filepath.Join(dir, "files"), 0750); err != nil {
 		return "", err
 	}
 	var manifest strings.Builder
-	for i, s := range snaps {
+	for i, s := range snap.files {
 		existed := 0
 		if s.existed {
 			existed = 1
@@ -343,66 +483,206 @@ func stageRollbackBundle(task armwallUpdateTask, snaps []fileSnapshot) (string, 
 	if err := writeAtomicFile(filepath.Join(dir, "manifest"), []byte(manifest.String()), 0600); err != nil {
 		return "", err
 	}
+	var naiveList strings.Builder
+	for _, name := range snap.naiveManifest {
+		naiveList.WriteString(name)
+		naiveList.WriteByte('\n')
+	}
+	if err := writeAtomicFile(filepath.Join(dir, "naive.manifest"), []byte(naiveList.String()), 0600); err != nil {
+		return "", err
+	}
+	var svcList strings.Builder
+	for _, svc := range task.PreActiveServices {
+		svc = strings.TrimSpace(svc)
+		if svc != "" {
+			svcList.WriteString(svc)
+			svcList.WriteByte('\n')
+		}
+	}
+	if err := writeAtomicFile(filepath.Join(dir, "services.list"), []byte(svcList.String()), 0600); err != nil {
+		return "", err
+	}
+	if !snap.dbExisted {
+		if err := writeAtomicFile(filepath.Join(dir, "db.absent"), []byte("1\n"), 0600); err != nil {
+			return "", err
+		}
+	}
+
+	task.RollbackBundleDir = dir
 	rolled := task
 	rolled.State, rolled.Stage = updateStateRolledBack, updateStateRolledBack
 	rolled.Message = "新版本启动失败，已自动回滚到旧版本"
 	rolled.Error = "restart health check failed"
+	rbFailed := task
+	rbFailed.State, rbFailed.Stage = updateStateFailed, updateStageRollbackFailed
+	rbFailed.Message = "新版本启动失败且回滚不完整，请检查回滚包"
+	rbFailed.Error = "__ARMWALL_RB_ERR__"
 	done := task
 	done.State, done.Stage, done.Message = updateStateCompleted, updateStateCompleted, "更新完成"
-	for name, doc := range map[string]armwallUpdateTask{"rolled_back.json": rolled, "completed.json": done} {
+	for name, doc := range map[string]armwallUpdateTask{
+		"rolled_back.json":     rolled,
+		"rollback_failed.json": rbFailed,
+		"completed.json":       done,
+	} {
 		data, _ := json.MarshalIndent(doc, "", "  ")
 		if err := writeAtomicFile(filepath.Join(dir, name), data, 0640); err != nil {
 			return "", err
 		}
 	}
-	services := []string{}
-	for _, svc := range task.PreActiveServices {
-		services = append(services, shellQuote(svc))
-	}
 	script := fmt.Sprintf(`#!/bin/sh
-# ArmWall self-update watchdog: verifies the restart, rolls back on failure.
+# ArmWall self-update watchdog: sole completion authority after restart.
 BUNDLE=%s
 TASK_FILE=%s
-SERVICES="%s"
+ARMWALL_BIN=%s
+DB_PATH=%s
+NAIVE_DIR=%s
+TARGET_VERSION=%s
+OLD_PID=%s
+
+write_task_json() {
+  cp -f "$1" "$TASK_FILE.tmp.$$" && chmod 0640 "$TASK_FILE.tmp.$$" && mv -f "$TASK_FILE.tmp.$$" "$TASK_FILE"
+}
+
+norm_ver() {
+  printf '%%s' "$1" | tr -d '\r' | awk '{print $NF}' | sed 's/^[vV]//'
+}
+
+check_armwall_pid() {
+  MAIN_PID=$(systemctl show -p MainPID --value armwall.service 2>/dev/null | tr -d '[:space:]')
+  case "$MAIN_PID" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  [ "$MAIN_PID" -gt 0 ] || return 1
+  [ "$MAIN_PID" != "$OLD_PID" ] || return 1
+  if [ -L "/proc/$MAIN_PID/exe" ]; then
+    EXE=$(readlink "/proc/$MAIN_PID/exe" 2>/dev/null || true)
+    if [ -n "$EXE" ]; then
+      case "$EXE" in
+        *"(deleted)"*) return 1 ;;
+      esac
+      REAL_BIN=$(readlink -f "$ARMWALL_BIN" 2>/dev/null || printf '%%s' "$ARMWALL_BIN")
+      [ "$EXE" = "$REAL_BIN" ] || return 1
+    fi
+  fi
+  return 0
+}
+
+rb_errs=""
+add_rb_err() {
+  if [ -n "$rb_errs" ]; then
+    rb_errs="$rb_errs; $1"
+  else
+    rb_errs="$1"
+  fi
+}
+
 sleep 8
 ok=1
 i=0
 while [ $i -lt 12 ]; do
-  if systemctl is-active --quiet armwall.service; then ok=0; break; fi
+  if systemctl is-active --quiet armwall.service && check_armwall_pid; then
+    GOT_VER=$(norm_ver "$("$ARMWALL_BIN" --version 2>/dev/null || true)")
+    if [ -n "$GOT_VER" ] && [ "$GOT_VER" = "$TARGET_VERSION" ]; then
+      ok=0
+      break
+    fi
+  fi
   i=$((i+1)); sleep 5
 done
 if [ $ok -eq 0 ]; then
   sleep 10
-  systemctl is-active --quiet armwall.service || ok=1
+  if ! (systemctl is-active --quiet armwall.service && check_armwall_pid); then
+    ok=1
+  fi
 fi
-if [ $ok -eq 0 ]; then
-  for s in $SERVICES; do
+if [ $ok -eq 0 ] && [ -f "$BUNDLE/services.list" ]; then
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
     k=0; good=1
     while [ $k -lt 6 ]; do
       if systemctl is-active --quiet "$s"; then good=0; break; fi
       k=$((k+1)); sleep 5
     done
     [ $good -eq 0 ] || ok=1
-  done
+  done < "$BUNDLE/services.list"
 fi
 if [ $ok -eq 0 ]; then
-  cp -f "$BUNDLE/completed.json" "$TASK_FILE" 2>/dev/null
+  write_task_json "$BUNDLE/completed.json" 2>/dev/null
   exit 0
 fi
+
+# Roll back files, newly added naive configs, and SQLite DB.
 while IFS='|' read -r mode existed idx path; do
   [ -n "$path" ] || continue
   if [ "$existed" = 1 ]; then
-    cp -f "$BUNDLE/files/$idx" "$path.rollback.$$" && chmod "$mode" "$path.rollback.$$" && mv -f "$path.rollback.$$" "$path"
+    if ! (cp -f "$BUNDLE/files/$idx" "$path.rollback.$$" && chmod "$mode" "$path.rollback.$$" && mv -f "$path.rollback.$$" "$path"); then
+      add_rb_err "restore $path"
+    fi
   else
-    rm -f "$path"
+    rm -f "$path" || add_rb_err "remove $path"
   fi
 done < "$BUNDLE/manifest"
-systemctl daemon-reload
-for s in $SERVICES; do systemctl restart "$s"; done
-systemctl restart armwall.service
-cp -f "$BUNDLE/rolled_back.json" "$TASK_FILE" 2>/dev/null
+
+if [ -d "$NAIVE_DIR" ] && [ -f "$BUNDLE/naive.manifest" ]; then
+  for f in "$NAIVE_DIR"/*; do
+    [ -f "$f" ] || continue
+    base=$(basename "$f")
+    if ! grep -Fxq "$base" "$BUNDLE/naive.manifest"; then
+      rm -f "$f" || add_rb_err "remove naive $base"
+    fi
+  done
+fi
+
+if [ -f "$BUNDLE/db.sqlite" ]; then
+  db_diverged=0
+  if [ -f "$DB_PATH" ]; then
+    if [ -s "$DB_PATH-wal" ]; then
+      db_diverged=1
+    elif [ -f "$BUNDLE/post_db.sha256" ] && command -v sha256sum >/dev/null 2>&1; then
+      cur_sum=$(sha256sum "$DB_PATH" 2>/dev/null | awk '{print $1}')
+      want_sum=$(tr -d '[:space:]' < "$BUNDLE/post_db.sha256")
+      if [ -n "$want_sum" ] && [ "$cur_sum" != "$want_sum" ]; then
+        db_diverged=1
+      fi
+    fi
+  fi
+  if [ $db_diverged -eq 1 ]; then
+    if mkdir -p "$BUNDLE/post-update-db"; then
+      for ext in "" "-wal" "-shm"; do
+        if [ -f "$DB_PATH$ext" ]; then
+          cp -f "$DB_PATH$ext" "$BUNDLE/post-update-db/$(basename "$DB_PATH$ext")" || add_rb_err "preserve post-update db$ext"
+        fi
+      done
+    else
+      add_rb_err "mkdir post-update-db"
+    fi
+  fi
+  rm -f "$DB_PATH-wal" "$DB_PATH-shm" || add_rb_err "remove db wal/shm"
+  if ! (cp -f "$BUNDLE/db.sqlite" "$DB_PATH.rollback.$$" && chmod 0600 "$DB_PATH.rollback.$$" && mv -f "$DB_PATH.rollback.$$" "$DB_PATH"); then
+    add_rb_err "restore db"
+  fi
+elif [ -f "$BUNDLE/db.absent" ]; then
+  rm -f "$DB_PATH" "$DB_PATH-wal" "$DB_PATH-shm" || add_rb_err "remove created db"
+fi
+
+systemctl daemon-reload || add_rb_err "systemctl daemon-reload"
+if [ -f "$BUNDLE/services.list" ]; then
+  while IFS= read -r s; do
+    [ -n "$s" ] || continue
+    systemctl restart "$s" || add_rb_err "restart $s"
+  done < "$BUNDLE/services.list"
+fi
+systemctl restart armwall.service || add_rb_err "restart armwall.service"
+
+if [ -z "$rb_errs" ]; then
+  write_task_json "$BUNDLE/rolled_back.json" 2>/dev/null
+else
+  json_err=$(printf '%%s' "$rb_errs" | tr '\n\r\t' '   ' | sed 's/\\/\\\\/g; s/"/\\"/g')
+  awk -v rep="$json_err" '{ while ((p=index($0,"__ARMWALL_RB_ERR__"))>0) $0=substr($0,1,p-1) rep substr($0,p+18); print }' "$BUNDLE/rollback_failed.json" > "$BUNDLE/rollback_failed.runtime.json" 2>/dev/null || cp -f "$BUNDLE/rollback_failed.json" "$BUNDLE/rollback_failed.runtime.json" 2>/dev/null
+  write_task_json "$BUNDLE/rollback_failed.runtime.json" 2>/dev/null
+fi
 exit 0
-`, shellQuote(dir), shellQuote(armwallUpdateTaskPath), strings.Join(services, " "))
+`, shellQuote(dir), shellQuote(armwallUpdateTaskPath), shellQuote(armwallBinaryPath), shellQuote(dbPath), shellQuote(naiveConfigDir), shellQuote(task.TargetVersion), shellQuote(strconv.Itoa(os.Getpid())))
 	scriptPath := filepath.Join(dir, "watchdog.sh")
 	if err := writeAtomicFile(scriptPath, []byte(script), 0700); err != nil {
 		return "", err
@@ -502,8 +782,27 @@ func runArmwallUpdateTask(id string, rel githubRelease, assets selectedReleaseAs
 	}
 
 	setUpdateStage(id, "installing", "正在备份并安装")
+	armwallUpdateInstalling.Store(true)
+	defer armwallUpdateInstalling.Store(false)
+
 	if err := backupArmwallBinary(); err != nil {
 		fail("备份当前程序失败", err)
+		return
+	}
+	bundleDir := filepath.Join(armwallSelfBackupDir, "self-update-rollback-"+id)
+	if err := os.MkdirAll(bundleDir, 0750); err != nil {
+		fail("创建回滚目录失败", err)
+		return
+	}
+	pruneRollbackBundles(bundleDir, keepRollbackBundles)
+	dbBackupPath := filepath.Join(bundleDir, "db.sqlite")
+	var dbExisted bool
+	if err := withStoreFileLock(func() error {
+		var bErr error
+		dbExisted, bErr = backupSQLiteDB(dbBackupPath)
+		return bErr
+	}); err != nil {
+		fail("备份数据库失败", err)
 		return
 	}
 	snaps, err := snapshotUpdateTargets(planInstallFiles(tarFiles))
@@ -511,23 +810,61 @@ func runArmwallUpdateTask(id string, rel githubRelease, assets selectedReleaseAs
 		fail("记录回滚快照失败", err)
 		return
 	}
-	preActive := activeServicesAmong("armwall-naive.service", "armwall-sing-box.service")
-	updateTask(id, func(t *armwallUpdateTask) { t.PreActiveServices = preActive })
-	if err := applyUpdateTransaction(tarFiles, binData, snaps); err != nil {
-		log.Printf("self-update %s: install failed and was rolled back: %v", id, err)
-		finishUpdateTask(id, updateStateRolledBack, "安装失败，已回滚到旧版本", err)
-		return
+	snap := updateSnapshot{
+		files:         snaps,
+		naiveManifest: listNaiveManifest(),
+		dbExisted:     dbExisted,
+		dbBackupPath:  dbBackupPath,
+		bundleDir:     bundleDir,
 	}
-
+	preActive := activeServicesAmong("armwall-naive.service", "armwall-sing-box.service")
+	updateTask(id, func(t *armwallUpdateTask) {
+		t.PreActiveServices = preActive
+		t.RollbackBundleDir = bundleDir
+	})
 	task, _ := func() (armwallUpdateTask, bool) {
 		armwallUpdateTaskMu.Lock()
 		defer armwallUpdateTaskMu.Unlock()
 		return readUpdateTaskLocked()
 	}()
-	if scriptPath, err := stageRollbackBundle(task, snaps); err != nil {
-		log.Printf("self-update %s: cannot stage rollback bundle: %v", id, err)
-	} else if err := armwallLaunchWatchdog(task, scriptPath); err != nil {
-		log.Printf("self-update %s: restart watchdog not started: %v", id, err)
+	scriptPath, err := stageRollbackBundle(task, snap)
+	if err != nil {
+		fail("生成回滚包失败", err)
+		return
+	}
+	if installErr, rollbackErr := applyUpdateTransaction(tarFiles, binData, snap); installErr != nil {
+		if rollbackErr != nil {
+			combined := fmt.Errorf("%w (rollback failed: %v)", installErr, rollbackErr)
+			log.Printf("self-update %s: install and rollback failed: %v", id, combined)
+			updateTask(id, func(t *armwallUpdateTask) {
+				t.State = updateStateFailed
+				t.Stage = updateStageRollbackFailed
+				t.Message = "安装失败且回滚不完整，请检查回滚包"
+				t.Error = combined.Error()
+			})
+			return
+		}
+		log.Printf("self-update %s: install failed and was rolled back: %v", id, installErr)
+		finishUpdateTask(id, updateStateRolledBack, "安装失败，已回滚到旧版本", installErr)
+		return
+	}
+	if err := recordPostUpdateDBChecksum(bundleDir); err != nil {
+		log.Printf("self-update %s: record post-update db checksum failed: %v", id, err)
+	}
+	if err := armwallLaunchWatchdog(task, scriptPath); err != nil {
+		log.Printf("self-update %s: restart watchdog not started, rolling back: %v", id, err)
+		if rErr := rollbackInstall(snap); rErr != nil {
+			combined := fmt.Errorf("启动重启看门狗失败: %v (rollback failed: %v)", err, rErr)
+			updateTask(id, func(t *armwallUpdateTask) {
+				t.State = updateStateFailed
+				t.Stage = updateStageRollbackFailed
+				t.Message = "启动重启看门狗失败且回滚不完整，请检查回滚包"
+				t.Error = combined.Error()
+			})
+			return
+		}
+		finishUpdateTask(id, updateStateRolledBack, "启动重启看门狗失败，已回滚到旧版本", err)
+		return
 	}
 	setUpdateStage(id, "restarting", fmt.Sprintf("ArmWall 已更新至 %s，正在重启服务...", rel.TagName))
 	armwallRestartFunc()

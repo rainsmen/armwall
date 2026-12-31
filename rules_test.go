@@ -173,3 +173,45 @@ func TestUnchangedRuleCheckDoesNotRestartProxy(t *testing.T) {
 		t.Fatalf("changed rule content should restart sing-box once, got %d", restarts)
 	}
 }
+
+func TestRuleSetUsesRuleDataDirAndBootstrapRewritesRemoteConfig(t *testing.T) {
+	setupAPITest(t, Store{
+		Mode:      "bypass_cn",
+		ProxyPort: 11080,
+		Nodes:     []Node{{ID: "n1", Name: "n1", Type: "shadowsocks", Server: "a.example.com", Port: 443, Method: "aes-128-gcm", Password: "p", Enabled: true}},
+	})
+	if err := os.MkdirAll(ruleDataDir, 0750); err != nil {
+		t.Fatal(err)
+	}
+	// Seed valid local rule file (requires sing-box validator only if present;
+	// check ruleSet path directly).
+	cnPath := filepath.Join(ruleDataDir, "geosite-cn.srs")
+	if err := os.WriteFile(cnPath, []byte("SRS\x01"), 0640); err != nil {
+		t.Fatal(err)
+	}
+	rs := ruleSet("geosite-cn")
+	if rs["type"] != "local" || rs["path"] != cnPath {
+		t.Fatalf("ruleSet must honor ruleDataDir=%s, got %+v", ruleDataDir, rs)
+	}
+
+	// Simulate fresh install where sing-box.json was written with remote rules
+	// before offline .srs files were validated/deployed.
+	if err := os.WriteFile(configPath, []byte(`{"route":{"rule_set":[{"type":"remote","tag":"geosite-cn"}]}}`), 0640); err != nil {
+		t.Fatal(err)
+	}
+	oldUpdateRule := updateRuleFn
+	t.Cleanup(func() { updateRuleFn = oldUpdateRule })
+	updateRuleFn = func(tag, _ string) (bool, error) {
+		return true, os.WriteFile(filepath.Join(ruleDataDir, tag+".srs"), []byte("SRS\x01"), 0640)
+	}
+	if _, err := bootstrapRules(); err != nil {
+		t.Fatal(err)
+	}
+	cfgBytes, err := os.ReadFile(configPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(cfgBytes), `"type": "remote"`) || !strings.Contains(string(cfgBytes), cnPath) {
+		t.Fatalf("expected bootstrapRules to rewrite remote rules to local path %s, got:\n%s", cnPath, cfgBytes)
+	}
+}

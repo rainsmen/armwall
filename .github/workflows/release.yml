@@ -35,7 +35,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "$GITHUB_REF_NAME" \
+          set -- \
             armwall-linux-amd64 \
             armwall-linux-arm64 \
             armwall-linux-armv6 \
@@ -46,3 +46,7 @@ jobs:
             --verify-tag \
             --generate-notes \
             --title "ArmWall $GITHUB_REF_NAME"
+          case "$GITHUB_REF_NAME" in
+            *-*) set -- "$@" --prerelease ;;
+          esac
+          gh release create "$GITHUB_REF_NAME" "$@"

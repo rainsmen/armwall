@@ -4,6 +4,22 @@ All notable changes to ArmWall will be documented in this file.
 
 ## [Unreleased]
 
+## [0.9.3-beta.1] - 2026-12-31
+
+### Fixed
+- **Self-update watchdog, single completion authority, and complete rollback**: iterate raw service names line-by-line in the watchdog script; enforce strict post-restart verification (active service, new `MainPID`, non-deleted `/proc/<pid>/exe`, `--version` match, 10s stability wait, and all pre-active services); prevent premature `completed` state in `GET /api/system/update/status` and frontend polling; guard mutating routes with HTTP `409 Conflict` during install without holding `flock` across `--write-config`; stage per-task rollback bundles with SQLite `VACUUM INTO` snapshots, preserve diverged post-update databases on rollback, report rollback errors accurately, and trigger in-process rollback if watchdog launch fails.
+- **Strict config import validation, store limits, and subscription node validation**: reject empty, malformed, or unknown-field import payloads in `parseConfigArchiveWithWarnings` (with legacy bare `Store` key normalization) alongside client-side JSON shape checking and change-summary confirmation; enforce store object count limits on writes; validate fetched subscription nodes and return HTTP `422` without overwriting existing nodes on failure.
+- **Disabled-node dependency consistency**: count only enabled nodes in dependency validation, cascade disabled detour nodes and degraded strategy groups in `normalizeStore`, and skip under-sized groups or dangling ACL references during runtime config generation.
+- **Failover actual vs desired state & read-back confirmation**: track `desired_node_id`, verify Clash API switches by read-back, surface realign/read-back failures as `degraded` with `realign_failed` events, probe the actual node carrying traffic, and show a danger banner when desired and actual nodes diverge.
+- **Fresh install offline rule ordering & `ruleDataDir`**: deploy offline `.srs` rule sets before the first `--write-config` and service restarts in `install.sh`, resolve rule-set paths from `ruleDataDir`, and rewrite remote-rule configs in `bootstrapRules` when local `.srs` files exist.
+- **Sole failover backup switch confirmation**: require explicit confirmation (`409` / `confirm_disable_failover`) before switching away to the sole enabled failover backup node.
+- **In-place subscription ordering & partial batch refresh**: preserve manual node slots in place during subscription refresh; return HTTP `207 Multi-Status` with per-subscription results on partial batch refreshes and offer one-click retry of failed subscriptions in the Web UI.
+
+### Changed
+- **Runtime config & SQLite write efficiency**: skip redundant `writeConfig` when runtime configs are unchanged and present; use row-level diff SQLite persistence (`saveStoreDiff`) with monotonic revision tracking.
+- **Web UI responsiveness**: patch `.node-failover-slot` badges in place during 15s polling (deferred while dragging or while a row menu is open), and chunk batch node latency testing with `AbortController` cancellation and incremental updates.
+- **CI, cache busting & beta release automation**: bumped static asset query strings to `v=20261231-1`, added `node tests/frontend-behavior-test.mjs` to CI, and updated `.github/workflows/release.yml` to automatically pass `--prerelease` for hyphenated pre-release tags.
+
 ## [0.9.2-dev] - 2026-12-29
 
 ### Added

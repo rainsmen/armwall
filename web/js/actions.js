@@ -154,7 +154,10 @@ async function handleAction(button) {
       await loadState(false);
     } else if (action === "delete-node") await deleteNodeByID(id);
     else if (action === "test-node") await testNode(id, method, button);
-    else if (action === "batch-test") await batchTestNodes(method || "tcp", button);
+    else if (action === "batch-test") {
+      // Allow clicking again while running to cancel the chunked batch test.
+      await batchTestNodes(method || "tcp", button);
+    }
     else if (action === "sort-nodes-delay") sortNodesByDelay();
     else if (action === "move-node") await moveNodeOrder(id, direction);
     else if (action === "clear-node-selection") {
@@ -217,9 +220,46 @@ async function handleAction(button) {
     } else if (action === "update-all-subscriptions") {
       button.textContent = "更新中...";
       toast("正在更新全部订阅，最长约 3 分钟...");
-      await request("/api/subscription/update", { method: "POST", timeoutMs: 180000 });
-      toast("全部订阅已更新");
-      await loadState(false);
+      const res = await request("/api/subscription/update", { method: "POST", timeoutMs: 180000 });
+      if (res?.partial || (res?.summary && res.summary.committed && res.summary.failed > 0)) {
+        await loadState(false);
+        const failedItems = (res.summary?.items || []).filter((item) => !item.ok);
+        const detail = failedItems.map((item) => `${item.name}: ${item.error}`).join("；");
+        toast(`部分订阅已更新（${res.summary.succeeded}/${res.summary.total} 成功）`, true);
+        if (
+          failedItems.length &&
+          (await showConfirmModal({
+            title: "部分订阅更新失败",
+            message: `已提交 ${res.summary.succeeded} 个成功订阅，以下 ${failedItems.length} 个失败：\n${detail}\n\n是否立即重试失败的订阅？`,
+            confirmText: "重试失败项",
+            danger: false,
+          }))
+        ) {
+          let retriedOk = 0;
+          const retryErrs = [];
+          for (const item of failedItems) {
+            try {
+              await request("/api/subscription/update-one", {
+                method: "POST",
+                body: { id: item.id },
+                timeoutMs: 180000,
+              });
+              retriedOk++;
+            } catch (retryErr) {
+              retryErrs.push(`${item.name}: ${retryErr.message}`);
+            }
+          }
+          await loadState(false);
+          if (retryErrs.length) {
+            toast(`重试完成：${retriedOk}/${failedItems.length} 成功；失败：${retryErrs.join("；")}`, true);
+          } else {
+            toast(`失败订阅已全部重试成功 (${retriedOk})`);
+          }
+        }
+      } else {
+        toast("全部订阅已更新");
+        await loadState(false);
+      }
     } else if (action === "delete-subscription") {
       if (
         !(await showConfirmModal({
@@ -299,12 +339,39 @@ async function handleAction(button) {
       toast("ACL 已删除");
       await loadState(false);
     } else if (action === "select-node") {
-      await request("/api/node/select", {
+      const nextID = $("activeNode").value;
+      const fo = appState.failover;
+      let confirmDisableFailover = false;
+      if (fo && fo.enabled) {
+        const enabledSet = new Set(
+          (appState.nodes || []).filter((n) => n.enabled).map((n) => n.id),
+        );
+        const remaining = [...new Set(fo.backup_node_ids || [])].filter(
+          (bid) => bid && bid !== nextID && enabledSet.has(bid),
+        );
+        if (remaining.length === 0) {
+          if (
+            !(await showConfirmModal({
+              title: "切换节点将关闭故障转移",
+              message: "切换到该节点后，故障转移列表将没有剩余可用备用节点，系统会自动关闭故障转移。确认继续？",
+              confirmText: "确认切换并关闭故障转移",
+              danger: true,
+            }))
+          )
+            return;
+          confirmDisableFailover = true;
+        }
+      }
+      const nextState = await request("/api/node/select", {
         method: "POST",
-        body: { id: $("activeNode").value },
+        body: { id: nextID, confirm_disable_failover: confirmDisableFailover },
       });
       activeNodeDraftID = "";
-      toast("运行节点已切换");
+      if (fo?.enabled && nextState?.failover && !nextState.failover.enabled) {
+        toast("运行节点已切换，故障转移已自动关闭", true);
+      } else {
+        toast("运行节点已切换");
+      }
       await loadState(false);
     } else if (action === "add-failover-backup") {
       const idToAdd = $("failoverBackupAdd").value;

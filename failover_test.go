@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"slices"
+	"strings"
 	"testing"
 	"time"
 )
@@ -95,11 +96,12 @@ func TestFailoverSkipsUnavailableBackup1ToBackup2(t *testing.T) {
 	store.Failover.FailureThreshold = 2
 	health := map[string]bool{"primary": false, "backup1": false, "backup2": true}
 	var switches []string
+	currentNow := "primary"
 
 	m := newFailoverManager()
 	m.loadStoreFn = func() (Store, error) { return store, nil }
 	m.proxyRunningFn = func() bool { return true }
-	m.proxyNowFn = func(string) (string, error) { return "primary", nil }
+	m.proxyNowFn = func(string) (string, error) { return currentNow, nil }
 	m.probeFn = func(tag, _ string) (int64, error) {
 		if health[tag] {
 			return 60, nil
@@ -108,6 +110,7 @@ func TestFailoverSkipsUnavailableBackup1ToBackup2(t *testing.T) {
 	}
 	m.selectFn = func(_, target string) error {
 		switches = append(switches, target)
+		currentNow = target
 		return nil
 	}
 
@@ -379,5 +382,90 @@ func TestFailoverConfigGenerationAndAPI(t *testing.T) {
 	case <-done:
 	case <-time.After(2 * time.Second):
 		t.Fatal("failover run loop did not exit on context cancel")
+	}
+}
+
+func TestFailoverRealignFailuresAndReadBackMismatch(t *testing.T) {
+	store := makeTestFailoverStore(true)
+	store.Failover.FailureThreshold = 1
+	health := map[string]bool{"primary": false, "backup1": true, "backup2": true}
+	currentNow := "primary"
+	var proxyNowErr error
+	var selectErr error
+	ignoreSelect := false
+	var probed []string
+
+	m := newFailoverManager()
+	m.loadStoreFn = func() (Store, error) { return store, nil }
+	m.proxyRunningFn = func() bool { return true }
+	m.proxyNowFn = func(string) (string, error) {
+		if proxyNowErr != nil {
+			return "", proxyNowErr
+		}
+		return currentNow, nil
+	}
+	m.probeFn = func(tag, _ string) (int64, error) {
+		probed = append(probed, tag)
+		if health[tag] {
+			return 40, nil
+		}
+		return 0, fmt.Errorf("down")
+	}
+	m.selectFn = func(_, target string) error {
+		if selectErr != nil {
+			return selectErr
+		}
+		if !ignoreSelect {
+			currentNow = target
+		}
+		return nil
+	}
+
+	ctx := context.Background()
+	// Fail over to backup1 normally.
+	m.step(ctx)
+	if st := m.status(); st.State != "failed_over" || st.ActiveNodeID != "backup1" {
+		t.Fatalf("expected failed_over on backup1, got %+v", st)
+	}
+
+	// Simulate external sing-box restart resetting selector to primary, while
+	// realign selectFn returns an error.
+	currentNow = "primary"
+	health["primary"] = true
+	selectErr = fmt.Errorf("clash api 500")
+	probed = nil
+	m.step(ctx)
+	st := m.status()
+	if st.State != "degraded" || st.ActiveNodeID != "primary" || st.DesiredNodeID != "backup1" || !strings.Contains(st.LastError, "clash api 500") {
+		t.Fatalf("expected degraded mismatch on realign error, got %+v", st)
+	}
+	if len(probed) == 0 || probed[0] != "primary" {
+		t.Fatalf("must probe actual carrying node (primary), got %v", probed)
+	}
+
+	// Read-back mismatch: selectFn returns nil but proxyNowFn stays on primary.
+	selectErr = nil
+	ignoreSelect = true
+	m.step(ctx)
+	st = m.status()
+	if st.State != "degraded" || st.ActiveNodeID != "primary" || st.DesiredNodeID != "backup1" || !strings.Contains(st.LastError, "mismatch") {
+		t.Fatalf("expected degraded on read-back mismatch, got %+v", st)
+	}
+
+	// Query failure preserves degraded and non-empty LastError.
+	ignoreSelect = false
+	proxyNowErr = fmt.Errorf("clash unreachable")
+	m.step(ctx)
+	st = m.status()
+	if st.State != "degraded" || !strings.Contains(st.LastError, "clash unreachable") {
+		t.Fatalf("expected degraded on proxyNowFn error, got %+v", st)
+	}
+
+	// Next healthy tick recovers cleanly to backup1.
+	proxyNowErr = nil
+	m.step(ctx)
+	st = m.status()
+	if st.State != "failed_over" || st.ActiveNodeID != "backup1" || st.DesiredNodeID != "" || st.LastError != "" {
+		t.Fatalf("expected clean recovery to failed_over backup1, got %+v", st)
 	}
 }

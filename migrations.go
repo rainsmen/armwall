@@ -51,10 +51,6 @@ func normalizeStore(s *Store) {
 			selectedOK = true
 		}
 	}
-	existingOutbounds := map[string]bool{"direct": true}
-	for id := range existingNodes {
-		existingOutbounds[id] = true
-	}
 	for i := range s.StrategyGroups {
 		group := &s.StrategyGroups[i]
 		kept := group.NodeIDs[:0]
@@ -72,23 +68,39 @@ func normalizeStore(s *Store) {
 				group.Selected = group.NodeIDs[0]
 			}
 		}
-		group.Disabled = len(group.NodeIDs) == 0 || (group.Type != "selector" && len(group.NodeIDs) < 2)
-		if !group.Disabled {
-			existingOutbounds[group.ID] = true
+	}
+	// Fixed-point loop: disabling a broken detour node can starve a strategy
+	// group of enabled members, which in turn can break downstream detour nodes.
+	for {
+		enabledNodes := enabledNodeSet(*s)
+		changed := false
+		for i := range s.StrategyGroups {
+			group := &s.StrategyGroups[i]
+			wantDisabled := !groupMeetsMinSize(*group, enabledNodes)
+			if group.Disabled != wantDisabled {
+				group.Disabled = wantDisabled
+				changed = true
+			}
+		}
+		if len(disableBrokenDetourNodes(s)) > 0 {
+			changed = true
+		}
+		if !changed {
+			break
 		}
 	}
-	if !existingOutbounds[s.TCPOutbound] {
+	enabledOutbounds := validOutboundTags(*s)
+	if s.TCPOutbound != "" && !enabledOutbounds[s.TCPOutbound] {
 		s.TCPOutbound = ""
 	}
-	if s.UDPOutbound != "same" && !existingOutbounds[s.UDPOutbound] {
+	if s.UDPOutbound != "" && s.UDPOutbound != "same" && !enabledOutbounds[s.UDPOutbound] {
 		s.UDPOutbound = ""
 	}
 	for i := range s.ACLRules {
-		if !existingOutbounds[s.ACLRules[i].Outbound] && s.ACLRules[i].Outbound != "block" {
+		if !enabledOutbounds[s.ACLRules[i].Outbound] {
 			s.ACLRules[i].Enabled = false
 		}
 	}
-	disableBrokenDetourNodes(s)
 	selectedOK = false
 	for _, node := range s.Nodes {
 		if node.ID == s.SelectedNode && node.Enabled {
